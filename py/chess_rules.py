@@ -139,7 +139,7 @@ class ChessRulesDataset(Dataset):
     supplies the items with an `EpochSampler`.
     """
 
-    def __init__(self, path, batch_size, *, shuffle=True, seed=0):
+    def __init__(self, path, batch_size, *, shuffle=True, seed=0, drop_last=True):
         self.path = Path(path)
         size = self.path.stat().st_size
         if size == 0 or size % RECORD_BYTES:
@@ -152,8 +152,12 @@ class ChessRulesDataset(Dataset):
         if not 0 < batch_size <= self.num_records:
             message = f"batch size {batch_size} does not fit {self.num_records} records"
             raise ValueError(message)
+        if not drop_last and shuffle:
+            message = "a partial last batch needs shuffle=False"
+            raise ValueError(message)
         self.batch_size = batch_size
         self.shuffle = shuffle
+        self.drop_last = drop_last
         self.seed = seed
         self._records = None  # opened lazily in every process
         self._plan = None  # (epoch, offset, order) of the last epoch asked for
@@ -162,7 +166,10 @@ class ChessRulesDataset(Dataset):
         """Return the batches per epoch (shuffling may lose one to the offset)."""
         if self.shuffle:
             return (self.num_records - (self.batch_size - 1)) // self.batch_size
-        return self.num_records // self.batch_size
+        if self.drop_last:
+            return self.num_records // self.batch_size
+        # the last batch may be smaller
+        return (self.num_records + self.batch_size - 1) // self.batch_size
 
     def __getitem__(self, index):
         epoch, k = index
@@ -244,14 +251,19 @@ def make_loader(
     world_size=1,
     pin_memory=None,
     prefetch_factor=4,
+    drop_last=True,
 ):
     """Build a DataLoader whose batches are uint8 tensors [B, 80].
 
     Every iteration of the loader is one epoch, and the next iteration is the
     next epoch. Pass `start_epoch` to continue a run. The loader never
     collates, shuffles or batches by itself: that is all done by the dataset.
+    `drop_last=False` (with `shuffle=False`) keeps the smaller last batch, so that
+    an evaluation sees every record.
     """
-    dataset = ChessRulesDataset(path, batch_size, shuffle=shuffle, seed=seed)
+    dataset = ChessRulesDataset(
+        path, batch_size, shuffle=shuffle, seed=seed, drop_last=drop_last
+    )
     sampler = EpochSampler(
         dataset, start_epoch=start_epoch, rank=rank, world_size=world_size
     )

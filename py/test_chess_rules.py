@@ -174,6 +174,37 @@ def test_the_returned_batch_is_a_writable_copy(tmp_path):
     assert record_ids(dataset[(0, 0)])[0].item() == 0
 
 
+def test_a_partial_last_batch_is_kept_when_asked(tmp_path):
+    path = write_records(tmp_path / "d.bin", 1000)
+    dropped = cr.ChessRulesDataset(path, 64, shuffle=False)
+    kept = cr.ChessRulesDataset(path, 64, shuffle=False, drop_last=False)
+
+    assert len(dropped) == 1000 // 64
+    assert len(kept) == -(-1000 // 64)
+    batches = [kept[(0, k)] for k in range(len(kept))]
+    assert [len(batch) for batch in batches[:-1]] == [64] * (len(kept) - 1)
+    assert len(batches[-1]) == 1000 - 64 * (len(kept) - 1)  # the rest
+    ids = torch.cat([record_ids(batch) for batch in batches])
+    assert ids.tolist() == list(range(1000))  # every record exactly once, in order
+
+
+def test_a_partial_batch_cannot_be_shuffled(tmp_path):
+    path = write_records(tmp_path / "d.bin", 200)
+
+    with pytest.raises(ValueError, match="shuffle=False"):
+        cr.ChessRulesDataset(path, 64, shuffle=True, drop_last=False)
+
+
+def test_the_loader_can_keep_the_partial_last_batch(tmp_path):
+    path = write_records(tmp_path / "d.bin", 1000)
+    loader = cr.make_loader(
+        path, 64, num_workers=0, shuffle=False, drop_last=False, pin_memory=False
+    )
+    ids = torch.cat([record_ids(batch) for batch in loader])
+
+    assert ids.tolist() == list(range(1000))
+
+
 def test_invalid_items_and_files_are_refused(tmp_path):
     path = write_records(tmp_path / "d.bin", 200)
     dataset = cr.ChessRulesDataset(path, 32, shuffle=False)

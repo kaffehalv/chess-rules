@@ -43,6 +43,37 @@ build/chess-rules --dir data --split eval  --samples-per-kind 10000
 build/chess-rules --dir data --split test  --samples-per-kind 10000
 ```
 
+## Weights and hard positions
+
+By default every legal kind gets `--samples-per-kind` examples and every illegal reason gets the same share of the
+total. Both can be changed, for example to build an evaluation set that is harder than the balanced one.
+
+```shell
+build/chess-rules --dir data --split eval --samples-per-kind 100000 \
+    --reason-weight ks_pinned=4,ks_unresolved_check=3 --kind-weight pawn_enpassant=2
+build/chess-rules --dir data --split eval --samples-per-kind 100000 --weights tools/weights-hard.txt
+```
+
+- **`--kind-weight NAME=W`:** the size of a legal kind relative to `--samples-per-kind`. Weight 2 gives twice the
+  examples, 0.5 half, 0 removes the kind. The sizes are exact, also with several threads.
+- **`--reason-weight NAME=W`:** the size of an illegal reason relative to the others: weight 3 gives three times the
+  examples of a reason of weight 1. Reasons are filled as far as the sources can supply them, and the others make up
+  the difference. A reason that ends up more than 10% short is reported on stderr.
+- **`--weights FILE`:** the same from a file, one `kind NAME WEIGHT` or `reason NAME WEIGHT` per line, `#` starts a
+  comment. The names are the ones in the record layout below.
+
+Besides random play and random boards, the generator builds positions that random play rarely reaches and in which a
+model that only knows the common cases goes wrong. They are always part of the data, and the scheduler uses them for
+the buckets they can fill: double checks (capturing or blocking one checker does not help), two pieces pinned along
+different lines, en passant where the double push gives check or the capturing pawn is pinned, and Chess960 castling
+where a rook or queen on the back rank attacks the king's destination once the castling rook has moved.
+
+The `.json` next to the data records the weights, the counts that were asked for (`kinds_asked`, `reasons_asked`) next
+to the counts that were made (`kinds`, `reasons`), and the examples per source.
+
+A dataset with other weights is not comparable to a balanced one by its overall accuracy: report the accuracy per
+bucket.
+
 ## Audit
 
 ```shell
@@ -58,7 +89,7 @@ GPU. It is independent of any model. To use it from another project, add this re
 it, or put `py/` on the `PYTHONPATH`:
 
 ```shell
-    pip install -e path/to/chess_rules          # installs the module chess_rules (needs numpy and torch)
+pip install -e path/to/chess_rules          # installs the module chess_rules (needs numpy and torch)
 ```
 
 To run its tests:
@@ -85,16 +116,18 @@ for epoch in range(epochs):                                            # one ite
         # targets: 1 for the first B rows (legal), 0 for the last B rows (illegal)
 ```
 
-- **Shuffling:** nwgen writes shuffled files. Each epoch the batch boundaries move by a random offset and the batches
+- **Shuffling:** chess-rules writes shuffled files. Each epoch the batch boundaries move by a random offset and the batches
   are visited in a random order, so there is no random access to the file. The order is a pure function of
   `(seed, epoch)`: runs are reproducible, persistent workers follow the epochs, and `start_epoch=` resumes a run.
 - **Distributed:** `rank=` and `world_size=` give every process its own share of every epoch.
+- **Evaluation:** `shuffle=False, drop_last=False` visits every record once, in file order, with a smaller last batch.
+  By default the last partial batch is dropped.
 
 ### The planes layout
 
 The tensors are 8x8 planes seen from the side to move: when black is to move the board is mirrored vertically and the
 colours are swapped, so the side to move is never an input and "us" always plays up the board. This is a symmetry of
-the rules, also for Chess960 and castling; `test_nwgen_data.py` checks it against python-chess (`Board.mirror()`)
+the rules, also for Chess960 and castling; `test_chess_rules.py` checks it against python-chess (`Board.mirror()`)
 for every record of a generated dataset.
 
 | field                             | shape           | content                                                                                                                                               |

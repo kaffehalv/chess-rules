@@ -6,11 +6,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <numeric>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -18,20 +21,25 @@
 
 #include "chess-rules/generator.hpp"
 #include "chess-rules/rules.hpp"
+#include "chess-rules/weights.hpp"
 
 [[noreturn]] void exit_with_message(const char* msg = nullptr) {
     if (msg) {
         std::cerr << "error: " << msg << "\n\n";
     }
-    std::cerr << "usage: chess-rules --split [train|eval|test] --samples-per-kind N [options]\n"
-                 "  --out                          filename (default <split>.bin)\n"
-                 "  --dir                          directory (not used if --out is set)\n"
-                 "  --variant standard|960|mixed   start positions (default mixed)\n"
-                 "  --threads T                    independent shards (default: hardware threads)\n"
-                 "  --seed S                       (default [train, eval, test] = [1, 2, 3])\n"
-                 "  --min-play-share X             minimum share of iterations on plain random play (default 0.25)\n"
-                 "  --no-shuffle                   keep generation order\n"
-                 "  --verbose\n";
+    std::cerr
+        << "usage: chess-rules --split [train|eval|test] --samples-per-kind N [options]\n"
+           "  --out                          filename (default <split>.bin)\n"
+           "  --dir                          directory (not used if --out is set)\n"
+           "  --variant standard|960|mixed   start positions (default mixed)\n"
+           "  --threads T                    independent shards (default: hardware threads)\n"
+           "  --seed S                       (default [train, eval, test] = [1, 2, 3])\n"
+           "  --min-play-share X             minimum share of iterations on plain random play (default 0.25)\n"
+           "  --kind-weight NAME=W[,NAME=W]  size of legal kinds relative to samples-per-kind (default 1, 0 = none)\n"
+           "  --reason-weight NAME=W[,..]    size of illegal reasons relative to each other (default 1)\n"
+           "  --weights FILE                 weights from a file, one `kind|reason NAME WEIGHT` per line\n"
+           "  --no-shuffle                   keep generation order\n"
+           "  --verbose\n";
     std::exit(msg ? EXIT_FAILURE : EXIT_SUCCESS);
 }
 
@@ -45,6 +53,7 @@ struct Args {
     bool shuffle           = true;
     bool verbose           = false;
     double play_share      = 0.25;
+    cr::Weights weights;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -89,6 +98,17 @@ Args parse_args(int argc, char** argv) {
             }
         } else if (a == "--min-play-share") {
             args.play_share = std::stod(next());
+        } else if (a == "--kind-weight" || a == "--reason-weight" || a == "--weights") {
+            const std::string value = next();
+            try {
+                if (a == "--weights") {
+                    args.weights.load(value);
+                } else {
+                    args.weights.set_list(a == "--kind-weight" ? "kind" : "reason", value);
+                }
+            } catch (const std::invalid_argument& e) {
+                exit_with_message(e.what());
+            }
         } else if (a == "--no-shuffle") {
             args.shuffle = false;
         } else if (a == "--verbose") {
@@ -104,6 +124,12 @@ Args parse_args(int argc, char** argv) {
         exit_with_message("--split and --samples-per-kind are required");
     }
 
+    try {
+        args.weights.validate();
+    } catch (const std::invalid_argument& e) {
+        exit_with_message(e.what());
+    }
+
     if (!user_seed) {
         args.seed = args.split + 1;
     }
@@ -116,13 +142,20 @@ Args parse_args(int argc, char** argv) {
                                   .replace_extension("bin");
     }
 
-    args.threads = static_cast<int>(std::min<std::uint64_t>(args.threads, args.per_kind));
+    // every shard needs a share of the largest legal kind
+    const cr::KindQuota quota   = args.weights.quota(args.per_kind);
+    const std::uint64_t largest = *std::max_element(quota.begin(), quota.end());
+    if (largest == 0) {
+        exit_with_message("the weights leave no examples");
+    }
+    args.threads = static_cast<int>(std::min<std::uint64_t>(args.threads, largest));
 
     return args;
 }
 
 std::pair<std::vector<cr::Example>, cr::Stats> run(const Args& args) {
     const auto starts = cr::split_chess960_starts(0)[args.split];
+    const auto quota  = args.weights.quota(args.per_kind);  // examples per legal kind, shared out over the shards
 
     std::vector<std::vector<cr::Example>> parts(args.threads);
     std::vector<cr::Stats> stats(args.threads);
@@ -132,6 +165,11 @@ std::pair<std::vector<cr::Example>, cr::Stats> run(const Args& args) {
             cr::Config cfg;
             cfg.kind_target =
                 args.per_kind / args.threads + (static_cast<std::uint64_t>(t) < args.per_kind % args.threads ? 1 : 0);
+            for (int k = 0; k < cr::NUM_KINDS; ++k) {
+                const auto threads = static_cast<std::uint64_t>(args.threads);
+                cfg.kind_quota[k]  = quota[k] / threads + (static_cast<std::uint64_t>(t) < quota[k] % threads ? 1 : 0);
+            }
+            cfg.weights = args.weights;
             cfg.seed    = args.seed * 0x9E3779B97F4A7C15ull + static_cast<std::uint64_t>(t) * 0xD1B54A32D192ED03ull + 1;
             cfg.split   = args.split;
             cfg.variant = args.variant;
@@ -149,7 +187,7 @@ std::pair<std::vector<cr::Example>, cr::Stats> run(const Args& args) {
     }
 
     std::vector<cr::Example> all;
-    all.reserve(args.per_kind * cr::NUM_KINDS);
+    all.reserve(std::accumulate(quota.begin(), quota.end(), std::uint64_t{0}));
     cr::Stats total;
     for (int t = 0; t < args.threads; ++t) {
         all.insert(all.end(), parts[t].begin(), parts[t].end());
@@ -198,7 +236,23 @@ void write_json(const std::filesystem::path& path, const Args& args, const cr::S
          "    \"ep_file\": \"uint8: file of the last double pawn push, 255 = none\",\n"
          "    \"white_to_move\": \"uint8\",\n"
          "    \"legal_kind, illegal_reason\": \"uint8 bucket ids, names below\"\n  },\n";
-    j << "  \"kinds\": {";
+    j << "  \"kind_weights\": {";
+    for (int k = 0; k < cr::NUM_KINDS; ++k) {
+        j << (k ? ", " : "") << "\"" << cr::kind_name(k) << "\": " << args.weights.kinds[k];
+    }
+    j << "},\n  \"reason_weights\": {";
+    for (int r = 0; r < cr::NUM_REASONS; ++r) {
+        j << (r ? ", " : "") << "\"" << cr::reason_name(r) << "\": " << args.weights.reasons[r];
+    }
+    j << "},\n  \"kinds_asked\": {";
+    for (int k = 0; k < cr::NUM_KINDS; ++k) {
+        j << (k ? ", " : "") << "\"" << cr::kind_name(k) << "\": " << stats.kind_target[k];
+    }
+    j << "},\n  \"reasons_asked\": {";
+    for (int r = 0; r < cr::NUM_REASONS; ++r) {
+        j << (r ? ", " : "") << "\"" << cr::reason_name(r) << "\": " << std::llround(stats.reason_target[r]);
+    }
+    j << "},\n  \"kinds\": {";
     for (int k = 0; k < cr::NUM_KINDS; ++k) {
         j << (k ? ", " : "") << "\"" << cr::kind_name(k) << "\": " << stats.kind[k];
     }
@@ -221,6 +275,25 @@ void write_json(const std::filesystem::path& path, const Args& args, const cr::S
     j << "}\n}\n";
 }
 
+// What the weights asked for against what the sources could supply. The legal kinds always get exactly their
+// number. An illegal reason that is too rare for its share gets less (more than 10% less is reported), and the
+// other reasons make up the difference.
+void report_supply(const cr::Stats& stats) {
+    bool short_of_any = false;
+    for (int r = 0; r < cr::NUM_REASONS; ++r) {
+        const double asked = stats.reason_target[r], got = static_cast<double>(stats.reason[r]);
+        if (got < 0.9 * asked) {
+            short_of_any = true;
+            std::cerr << "warning: reason " << cr::reason_name(r) << ": asked for about " << std::llround(asked)
+                      << ", the sources supplied " << stats.reason[r] << " (" << std::llround(100 * got / asked)
+                      << "%)\n";
+        }
+    }
+    if (short_of_any) {
+        std::cerr << "         the other reasons got the difference\n";
+    }
+}
+
 int main(int argc, char** argv) {
     Args args = parse_args(argc, argv);
 
@@ -235,6 +308,7 @@ int main(int argc, char** argv) {
 
     std::cerr << "wrote " << examples.size() << " examples to " << args.out_path << " in " << secs << " s ("
               << static_cast<std::uint64_t>(examples.size() / secs) << " examples/s)\n";
+    report_supply(stats);
 
     return EXIT_SUCCESS;
 }

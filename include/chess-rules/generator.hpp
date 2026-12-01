@@ -15,16 +15,19 @@
 
 #include "chess-rules/chess960.hpp"
 #include "chess-rules/rules.hpp"
+#include "chess-rules/weights.hpp"
 
 namespace cr {
 
 enum class Variant { STANDARD, CHESS960, MIXED };
 
 struct Config {
-    std::uint64_t kind_target = 1000;  // examples per legal kind
-    std::uint64_t seed        = 1;
-    int split                 = 0;  // 0 train, 1 validation, 2 test (by position hash, 80 / 10 / 10)
-    Variant variant           = Variant::MIXED;
+    std::uint64_t kind_target = 1000;  // examples per legal kind of weight 1
+    Weights weights;                   // relative size of every legal kind and illegal reason, 1 unless set
+    KindQuota kind_quota{};            // exact examples per legal kind; all zero = kind_target scaled by the weights
+    std::uint64_t seed = 1;
+    int split          = 0;  // 0 train, 1 validation, 2 test (by position hash, 80 / 10 / 10)
+    Variant variant    = Variant::MIXED;
     std::vector<int> starts;  // Chess960 start indices used for play; empty = all 960
     std::uint32_t max_plies = 250;
     int calibration_iters   = 10000;  // iterations per source used to measure what each source can supply
@@ -33,28 +36,34 @@ struct Config {
     bool verbose            = false;
 };
 
+constexpr int MAX_SOURCES = 16;
+
 struct Stats {
     std::array<std::uint64_t, NUM_KINDS> kind{};
+    std::array<std::uint64_t, NUM_KINDS> kind_target{};  // what was asked for ...
+    std::array<double, NUM_REASONS> reason_target{};     // ... to compare with what the sources could supply
     std::array<std::uint64_t, NUM_REASONS> reason{};
     std::array<std::array<std::uint64_t, NUM_REASONS>, NUM_KINDS> joint{};
-    std::array<std::uint64_t, 8> source_iterations{};
-    std::array<std::uint64_t, 8> source_examples{};
+    std::array<std::uint64_t, MAX_SOURCES> source_iterations{};
+    std::array<std::uint64_t, MAX_SOURCES> source_examples{};
     std::uint64_t iterations     = 0;
     std::uint64_t rejected_split = 0, rejected_no_kind = 0, rejected_no_illegal = 0;
 
     void merge(const Stats& o) {
         for (int i = 0; i < NUM_KINDS; ++i) {
             kind[i] += o.kind[i];
+            kind_target[i] += o.kind_target[i];
         }
         for (int i = 0; i < NUM_REASONS; ++i) {
             reason[i] += o.reason[i];
+            reason_target[i] += o.reason_target[i];
         }
         for (int i = 0; i < NUM_KINDS; ++i) {
             for (int j = 0; j < NUM_REASONS; ++j) {
                 joint[i][j] += o.joint[i][j];
             }
         }
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < MAX_SOURCES; ++i) {
             source_iterations[i] += o.source_iterations[i];
             source_examples[i] += o.source_examples[i];
         }
@@ -150,9 +159,24 @@ inline int chebyshev(int a, int b) {
 
 class Shard {
    public:
-    enum Source { PLAY, SPARSE, CASTLE, EP, PROMO, PIN, TERMINAL, NUM_SOURCES };
+    enum Source {
+        PLAY,
+        SPARSE,
+        CASTLE,
+        EP,
+        PROMO,
+        PIN,
+        TERMINAL,
+        DOUBLE_CHECK,  // the hard builders: rare positions that decide whether a model really knows the rules
+        DOUBLE_PIN,
+        EP_HARD,
+        CASTLE_HARD,
+        NUM_SOURCES
+    };
+    static_assert(NUM_SOURCES <= MAX_SOURCES);
     static const char* source_name(int s) {
-        static const char* n[] = {"play", "sparse", "castle", "en_passant", "promotion", "pin", "terminal"};
+        static const char* n[] = {"play",     "sparse",       "castle",     "en_passant",      "promotion",  "pin",
+                                  "terminal", "double_check", "double_pin", "en_passant_hard", "castle_hard"};
         return n[s];
     }
 
@@ -163,15 +187,17 @@ class Shard {
         }
         scratch_.set960(true);
         play_.set960(true);
+        cfg_.weights.validate();
+        set_targets();
         calibrate(cfg_.calibration_iters);
         compute_quota();
     }
 
     const Stats& stats() const { return stats_; }
 
-    // Generates until every cell has reached its quota (so every legal kind has kind_target examples).
+    // Generates until every cell has reached its quota (so every legal kind has its number of examples).
     void run(std::vector<Example>& out) {
-        out.reserve(out.size() + cfg_.kind_target * NUM_KINDS);
+        out.reserve(out.size() + total_target_);
         std::uint64_t last_progress = 0, total = 0, next_report = 1;
         while (!all_full()) {
             const Source src = pick_source();
@@ -195,7 +221,7 @@ class Shard {
             }
             if (cfg_.verbose && total >= next_report) {
                 report(total);
-                next_report = total + std::max<std::uint64_t>(1, cfg_.kind_target * NUM_KINDS / 20);
+                next_report = total + std::max<std::uint64_t>(1, total_target_ / 20);
             }
         }
     }
@@ -263,12 +289,15 @@ class Shard {
     // ------------------------------------------------------------------ quotas and scheduling
     //
     // Every example fills one cell (legal kind, illegal reason). Cell quotas are chosen so that every kind
-    // has kind_target examples and every reason has about the same number, using only cells that some
+    // has its number of examples and every reason has its share, using only cells that some
     // source can actually produce. Cells fill independently, so there is no lockstep pacing; the scheduler
     // simply sends effort to the sources that can supply the cells that are still open.
-    static constexpr double SOURCE_COST[NUM_SOURCES] = {1.5, 1.4,  3.2, 1.5,
-                                                        1.6, 0.95, 2.3};  // microseconds / iteration
+    static constexpr double SOURCE_COST[NUM_SOURCES] = {1.5, 1.4, 3.2, 1.5, 1.6, 0.95,
+                                                        2.3, 0.9, 0.8, 1.3, 1.75};  // microseconds / iteration
 
+    KindQuota row_target_{};                        // examples per legal kind
+    std::uint64_t total_target_ = 0;                // examples in all
+    std::array<double, NUM_REASONS> col_target_{};  // examples per illegal reason that the weights ask for
     std::array<std::array<std::uint64_t, NUM_REASONS>, NUM_KINDS> quota_{};
     std::vector<double> supply_;  // [source][kind][reason]: P(a position offers this cell)
     double weight_[NUM_SOURCES] = {};
@@ -277,11 +306,11 @@ class Shard {
     double& supply(int s, int k, int r) { return supply_[(s * NUM_KINDS + k) * NUM_REASONS + r]; }
 
     bool cell_open(int k, int r) const { return stats_.joint[k][r] < quota_[k][r]; }
-    bool kind_open(int k) const { return stats_.kind[k] < cfg_.kind_target; }
+    bool kind_open(int k) const { return stats_.kind[k] < row_target_[k]; }
 
     bool all_full() const {
         for (int k = 0; k < NUM_KINDS; ++k) {
-            if (stats_.kind[k] < cfg_.kind_target) {
+            if (kind_open(k)) {
                 return false;
             }
         }
@@ -336,10 +365,28 @@ class Shard {
         }
     }
 
-    // Iterative proportional fitting: rows sum to kind_target, columns to about the same number each.
+    // What the weights ask for: a number of examples per legal kind and a share of the total per illegal reason.
+    void set_targets() {
+        const bool explicit_quota =
+            std::any_of(cfg_.kind_quota.begin(), cfg_.kind_quota.end(), [](const std::uint64_t n) { return n > 0; });
+        row_target_   = explicit_quota ? cfg_.kind_quota : cfg_.weights.quota(cfg_.kind_target);
+        total_target_ = 0;
+        for (const std::uint64_t n : row_target_) {
+            total_target_ += n;
+        }
+        double weight_sum = 0;
+        for (const double w : cfg_.weights.reasons) {
+            weight_sum += w;
+        }
+        for (int r = 0; r < NUM_REASONS; ++r) {
+            col_target_[r] = double(total_target_) * cfg_.weights.reasons[r] / weight_sum;
+        }
+        stats_.kind_target   = row_target_;
+        stats_.reason_target = col_target_;
+    }
+
+    // Iterative proportional fitting: row k sums to the examples of legal kind k, column r to the share of reason r.
     void compute_quota() {
-        const double row_total = double(cfg_.kind_target);
-        const double col_total = row_total * double(NUM_KINDS) / double(NUM_REASONS);
         double q[NUM_KINDS][NUM_REASONS];
         for (int k = 0; k < NUM_KINDS; ++k) {
             for (int r = 0; r < NUM_REASONS; ++r) {
@@ -359,7 +406,7 @@ class Shard {
                 }
                 if (sum > 0) {
                     for (int r = 0; r < NUM_REASONS; ++r) {
-                        q[k][r] *= row_total / sum;
+                        q[k][r] *= double(row_target_[k]) / sum;
                     }
                 }
             }
@@ -370,12 +417,12 @@ class Shard {
                 }
                 if (sum > 0) {
                     for (int k = 0; k < NUM_KINDS; ++k) {
-                        q[k][r] *= col_total / sum;
+                        q[k][r] *= col_target_[r] / sum;
                     }
                 }
             }
         }
-        // round each row to integers that sum to exactly kind_target (largest remainder)
+        // round each row to integers that sum to exactly the examples of its legal kind (largest remainder)
         for (int k = 0; k < NUM_KINDS; ++k) {
             double sum = 0;
             for (int r = 0; r < NUM_REASONS; ++r) {
@@ -384,13 +431,13 @@ class Shard {
             std::array<std::pair<double, int>, NUM_REASONS> frac;
             std::uint64_t assigned = 0;
             for (int r = 0; r < NUM_REASONS; ++r) {
-                const double v = sum > 0 ? q[k][r] * row_total / sum : 0.0;
+                const double v = sum > 0 ? q[k][r] * double(row_target_[k]) / sum : 0.0;
                 quota_[k][r]   = static_cast<std::uint64_t>(v);
                 assigned += quota_[k][r];
                 frac[r] = {-(v - std::floor(v)), r};
             }
             std::sort(frac.begin(), frac.end());
-            for (std::uint64_t i = 0; assigned < cfg_.kind_target && i < NUM_REASONS && sum > 0; ++i, ++assigned) {
+            for (std::uint64_t i = 0; assigned < row_target_[k] && i < NUM_REASONS && sum > 0; ++i, ++assigned) {
                 ++quota_[k][frac[i].second];
             }
         }
@@ -443,7 +490,7 @@ class Shard {
     void report(std::uint64_t total) const {
         std::cerr << "[" << total << " examples] kinds:";
         for (int k = 0; k < NUM_KINDS; ++k) {
-            std::cerr << " " << int(100 * stats_.kind[k] / cfg_.kind_target) << "%";
+            std::cerr << " " << int(100 * stats_.kind[k] / std::max<std::uint64_t>(1, row_target_[k])) << "%";
         }
         std::cerr << "\n";
     }
@@ -462,6 +509,14 @@ class Shard {
                 return build_promo();
             case PIN:
                 return build_pin();
+            case DOUBLE_CHECK:
+                return build_double_check();
+            case DOUBLE_PIN:
+                return build_double_pin();
+            case EP_HARD:
+                return build_ep_hard();
+            case CASTLE_HARD:
+                return build_castle_hard();
             default:
                 return build_terminal();
         }
@@ -501,7 +556,7 @@ class Shard {
             if (!kind_open(k) || !an_.kind_available(k)) {
                 continue;
             }
-            kinds[nk++] = {-double(stats_.kind[k]) / double(cfg_.kind_target) + rng_.uniform() * 1e-6, k};
+            kinds[nk++] = {-double(stats_.kind[k]) / double(row_target_[k]) + rng_.uniform() * 1e-6, k};
         }
         if (nk == 0) {
             ++stats_.rejected_no_kind;
@@ -903,6 +958,13 @@ class Shard {
 
     // Loads the grid into scratch_ and checks that the side not to move is not in check.
     bool load(const Grid& g, bool white_to_move, const std::string& castling = "") {
+        for (const char right : castling) {  // a castling right needs its rook
+            const bool white_right = right >= 'A' && right <= 'H';
+            if ((white_right || (right >= 'a' && right <= 'h')) &&
+                g.c[(white_right ? 0 : 56) + right - (white_right ? 'A' : 'a')] != (white_right ? 'R' : 'r')) {
+                return false;
+            }
+        }
         if (!scratch_.setFen(grid_fen(g, white_to_move, castling))) {
             return false;
         }
@@ -1187,10 +1249,319 @@ class Shard {
             if (Code::of(m) == push) {
                 scratch_.makeMove(m);  // the library records the en passant square: an enemy pawn is adjacent
                 ep_file_ = f;
+                // see build_ep_hard: a push allowed in an impossible double check leaves the king attacked
+                return !scratch_.isAttacked(scratch_.kingSq(~scratch_.sideToMove()), scratch_.sideToMove());
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------ hard position builders
+    //
+    // Random play and random boards rarely reach the positions in which a model that has only learned the common
+    // cases goes wrong: double checks, several pinned pieces, en passant with a check or a pin, castling that a
+    // rook on the back rank makes illegal. These builders make them on purpose. Like the other builders they only
+    // propose positions; the labels come from the rules.
+
+    static char as_color(const char piece, const bool white) {
+        return white ? piece : static_cast<char>(piece - 'A' + 'a');
+    }
+
+    // The squares from `from` in direction d (0-3 straight, 4-7 diagonal), the nearest first, up to the edge.
+    static int ray_squares(const int from, const int d, std::array<int, 7>& ray) {
+        static const int dx[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+        static const int dy[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+        int len                = 0;
+        for (int step = 1; step < 8; ++step) {
+            const int f = (from & 7) + dx[d] * step, r = (from >> 3) + dy[d] * step;
+            if (f < 0 || f > 7 || r < 0 || r > 7) {
+                break;
+            }
+            ray[len++] = r * 8 + f;
+        }
+        return len;
+    }
+
+    // '*' marks squares that must stay empty while pieces are added to a grid; this turns the marks into empty squares.
+    static void clear_markers(Grid& g) {
+        g.occ = 0;
+        for (int sq = 0; sq < 64; ++sq) {
+            if (g.c[sq] == '*') {
+                g.c[sq] = 0;
+            }
+            if (g.c[sq]) {
+                g.occ |= 1ull << sq;
+            }
+        }
+    }
+
+    // A king of the given colour on a random empty square at least two steps from `other`.
+    bool place_king_away(Grid& g, const int other, const bool white) {
+        for (int t = 0; t < 50; ++t) {
+            const int sq = static_cast<int>(rng_.below(64));
+            if (g.empty(sq) && chebyshev(sq, other) >= 2) {
+                g.put(sq, white ? 'K' : 'k');
                 return true;
             }
         }
         return false;
+    }
+
+    // Puts a piece that checks the king of colour `white` on `king`. Type 0: rook or queen, 1: bishop or queen,
+    // 2: knight, 3: pawn.
+    bool place_checker(Grid& g, const int king, const bool white, const int type) {
+        if (type <= 1) {
+            std::array<int, 7> ray;
+            const int len = ray_squares(king, type == 0 ? rng_.range(0, 3) : rng_.range(4, 7), ray);
+            if (len == 0) {
+                return false;
+            }
+            const int sq = ray[rng_.below(static_cast<std::uint32_t>(len))];
+            if (!g.empty(sq)) {
+                return false;
+            }
+            g.put(sq, as_color(rng_.chance(0.3) ? 'Q' : (type == 0 ? 'R' : 'B'), !white));
+            return true;
+        }
+        const int file = king & 7, rank = king >> 3;
+        if (type == 2) {
+            static const int jump[8][2] = {{1, 2}, {2, 1}, {-1, 2}, {-2, 1}, {1, -2}, {2, -1}, {-1, -2}, {-2, -1}};
+            const int first             = static_cast<int>(rng_.below(8));
+            for (int i = 0; i < 8; ++i) {
+                const int f = file + jump[(first + i) & 7][0], r = rank + jump[(first + i) & 7][1];
+                if (f >= 0 && f <= 7 && r >= 0 && r <= 7 && g.empty(r * 8 + f)) {
+                    g.put(r * 8 + f, as_color('N', !white));
+                    return true;
+                }
+            }
+            return false;
+        }
+        // an enemy pawn attacks towards its own promotion side: a black pawn above a white king, a white one below
+        const int pawn_rank = white ? rank + 1 : rank - 1;
+        const int pawn_file = file + (rng_.chance(0.5) ? 1 : -1);
+        if (pawn_rank < 1 || pawn_rank > 6 || pawn_file < 0 || pawn_file > 7 || !g.empty(pawn_rank * 8 + pawn_file)) {
+            return false;
+        }
+        g.put(pawn_rank * 8 + pawn_file, as_color('P', !white));
+        return true;
+    }
+
+    // The side to move is in check from two different kinds of piece. Only king moves are legal, and capturing or
+    // blocking one of the checkers does not help. Two checkers of the same kind are avoided on purpose: the library
+    // mishandles them and they cannot occur in a game (see library_handles_checks).
+    bool build_double_check() {
+        Grid g;
+        const bool white = rng_.chance(0.5);  // the side in check
+        const int king   = static_cast<int>(rng_.below(64));
+        g.put(king, as_color('K', white));
+
+        const int first = rng_.range(0, 3);
+        int second      = rng_.range(0, 2);
+        if (second >= first) {
+            ++second;
+        }
+        if (!place_checker(g, king, white, first) || !place_checker(g, king, white, second) ||
+            !place_king_away(g, king, !white)) {
+            return false;
+        }
+        const int n = rng_.range(2, 7);  // mostly defenders: pieces that could capture or block one of the checkers
+        for (int i = 0; i < n; ++i) {
+            place_random_piece(g, rng_.chance(0.65) ? white : !white);
+        }
+        return load(g, white) && scratch_.checkers().count() == 2;
+    }
+
+    // Two pieces of the side to move are pinned to its king along two different lines, each of them may only move
+    // along its own line. Sometimes a knight gives check as well, which a pinned piece cannot capture.
+    bool build_double_pin() {
+        Grid g;
+        const bool white = rng_.chance(0.5);
+        const int king   = static_cast<int>(rng_.below(64));
+        g.put(king, as_color('K', white));
+
+        const int first = rng_.range(0, 7);
+        int second      = rng_.range(0, 6);
+        if (second >= first) {
+            ++second;
+        }
+        for (const int d : {first, second}) {
+            std::array<int, 7> ray;
+            const int len = ray_squares(king, d, ray);
+            if (len < 2) {
+                return false;
+            }
+            const int i       = rng_.range(0, len - 2);
+            const int j       = rng_.range(i + 1, len - 1);
+            const char own    = "PNBBRRQQ"[rng_.below(8)];
+            const char pinner = rng_.chance(0.3) ? 'Q' : (d < 4 ? 'R' : 'B');
+            if (own == 'P' && ((ray[i] >> 3) == 0 || (ray[i] >> 3) == 7)) {
+                return false;
+            }
+            g.put(ray[i], as_color(own, white));
+            g.put(ray[j], as_color(pinner, !white));
+            for (int step = 0; step < j; ++step) {
+                if (g.empty(ray[step])) {
+                    g.put(ray[step], '*');  // nothing may land between the king and the pinner
+                }
+            }
+        }
+        if (rng_.chance(0.25) && !place_checker(g, king, white, 2)) {
+            return false;
+        }
+        if (!place_king_away(g, king, !white)) {
+            return false;
+        }
+        const int n = rng_.range(0, 4);
+        for (int i = 0; i < n; ++i) {
+            place_random_piece(g, rng_.chance(0.5));
+        }
+        clear_markers(g);
+        return load(g, white);
+    }
+
+    // En passant positions that are hard to judge. Either the double push gives check, so that the capture is one
+    // of the ways out of it, or the capturing pawn is pinned, so that the capture is legal only along the pin line.
+    bool build_ep_hard() {
+        Grid g;
+        const bool white_push = rng_.chance(0.5);
+        const int dir         = white_push ? 1 : -1;
+        const int f           = static_cast<int>(rng_.below(8));
+        const int start       = white_push ? 1 : 6;
+        const int mid         = start + dir;
+        const int dest        = start + 2 * dir;
+        const int fe          = f + (rng_.chance(0.5) ? 1 : -1);
+        if (fe < 0 || fe > 7) {
+            return false;
+        }
+        g.put(start * 8 + f, as_color('P', white_push));
+        g.put(mid * 8 + f, '*');
+        g.put(dest * 8 + f, '*');
+        const int capturer = dest * 8 + fe;
+        g.put(capturer, as_color('P', !white_push));
+
+        int enemy_king = -1;
+        if (rng_.chance(0.5)) {
+            // the pushed pawn attacks the enemy king: it stands one rank beyond the pawn, a file to the side
+            const int kf = f + (rng_.chance(0.5) ? 1 : -1);
+            if (kf < 0 || kf > 7) {
+                return false;
+            }
+            enemy_king = (dest + dir) * 8 + kf;
+            g.put(enemy_king, as_color('K', !white_push));
+        } else {
+            // the capturing pawn is pinned along a file or a diagonal: the king on one side of it, a slider of the
+            // pusher on the other
+            static const int lines[3][2] = {{2, 3}, {4, 7}, {5, 6}};
+            const int* line              = lines[rng_.below(3)];
+            const int swap               = rng_.chance(0.5) ? 1 : 0;
+            std::array<int, 7> toward_king, toward_pinner;
+            const int king_len   = ray_squares(capturer, line[swap], toward_king);
+            const int pinner_len = ray_squares(capturer, line[1 - swap], toward_pinner);
+            if (king_len < 1 || pinner_len < 1) {
+                return false;
+            }
+            const int a = rng_.range(1, king_len), b = rng_.range(1, pinner_len);
+            const std::array<int, 7>* rays[2] = {&toward_king, &toward_pinner};
+            const int distance[2]             = {a, b};
+            for (int side = 0; side < 2; ++side) {
+                for (int step = 0; step < distance[side]; ++step) {
+                    const int sq = (*rays[side])[step];
+                    if (step + 1 < distance[side] && g.c[sq] == '*') {
+                        continue;  // the square of the en passant capture is on the line and stays empty
+                    }
+                    if (!g.empty(sq)) {
+                        return false;
+                    }
+                    g.put(sq, '*');
+                }
+            }
+            enemy_king       = toward_king[a - 1];
+            const int pinner = toward_pinner[b - 1];
+            g.put(enemy_king, as_color('K', !white_push));
+            const bool straight = line[0] < 4;
+            g.put(pinner, as_color(rng_.chance(0.3) ? 'Q' : (straight ? 'R' : 'B'), white_push));
+        }
+        if (!place_king_away(g, enemy_king, white_push)) {
+            return false;
+        }
+        const int n = rng_.range(0, 4);
+        for (int i = 0; i < n; ++i) {
+            place_random_piece(g, rng_.chance(0.5));
+        }
+        clear_markers(g);
+        if (!load(g, white_push)) {
+            return false;
+        }
+        const Code push = Code(start * 8 + f, dest * 8 + f);
+        chess::Movelist legal;
+        chess::movegen::legalmoves(legal, scratch_);
+        for (const chess::Move m : legal) {
+            if (Code::of(m) == push) {
+                scratch_.makeMove(m);  // the library records the en passant square: an enemy pawn is adjacent
+                ep_file_ = f;
+                // A push that the library allowed while the king was in an impossible double check (see
+                // library_handles_checks) leaves the pusher's king attacked: not a position of any game.
+                return !scratch_.isAttacked(scratch_.kingSq(~scratch_.sideToMove()), scratch_.sideToMove());
+            }
+        }
+        return false;
+    }
+
+    // Chess960 castling with an enemy rook or queen on the back rank, outside the castling rook. While the rook is
+    // there it shields the squares behind it, so the king is not in check; once it has moved the king's destination
+    // may be attacked. Everything between the king, the rook and their destinations is empty, so the castle is
+    // illegal only because of that attack. Needs a start position in which the rook does not stand on the edge.
+    bool build_castle_hard() {
+        const std::string fen = chess960_fen(pick_start());
+        Grid g                = grid_from_placement(fen.substr(0, fen.find(' ')));
+        const bool white      = rng_.chance(0.5);
+        const int base        = white ? 0 : 56;
+
+        int king_file = -1;
+        std::array<int, 2> rook_file{-1, -1};  // queen side, king side
+        for (int f = 0; f < 8; ++f) {
+            if (g.c[base + f] == as_color('K', white)) {
+                king_file = f;
+            }
+        }
+        for (int f = 0; f < 8; ++f) {
+            if (g.c[base + f] == as_color('R', white)) {
+                rook_file[f < king_file ? 0 : 1] = f;
+            }
+        }
+        const int side = rng_.range(0, 1);
+        const int rf   = rook_file[side];
+        if (rf < 0 || (side == 0 ? rf : 7 - rf) < 1) {
+            return false;  // no room outside the rook
+        }
+        const int king_dest = side == 0 ? 2 : 6, rook_dest = side == 0 ? 3 : 5;
+        const int attacker = side == 0 ? rng_.range(0, rf - 1) : rng_.range(rf + 1, 7);
+        const int lo       = std::min({king_file, rf, king_dest, rook_dest, attacker});
+        const int hi       = std::max({king_file, rf, king_dest, rook_dest, attacker});
+        for (int f = lo; f <= hi; ++f) {
+            if (f != king_file && f != rf) {
+                g.remove(base + f);  // the path is free, and so is the line between the attacker and the rook
+            }
+        }
+        g.put(base + attacker, as_color(rng_.chance(0.5) ? 'R' : 'Q', !white));
+        for (int f = lo; f <= hi; ++f) {
+            if (g.empty(base + f)) {
+                g.put(base + f, '*');
+            }
+        }
+
+        const int n = rng_.range(0, 3);
+        for (int i = 0; i < n; ++i) {
+            place_random_piece(g, rng_.chance(0.5));
+        }
+        clear_markers(g);
+
+        std::string castling(1, static_cast<char>((white ? 'A' : 'a') + rf));
+        const int other = rook_file[1 - side];
+        if (other >= 0 && g.c[base + other] == as_color('R', white) && rng_.chance(0.5)) {  // not removed above
+            castling += static_cast<char>((white ? 'A' : 'a') + other);
+        }
+        return load(g, white, castling);
     }
 
     // A position in which the side to move has no legal move: a position with a heavily armed side plus one
@@ -1259,7 +1630,8 @@ class Shard {
         const chess::Move m = terminal[rng_.below(count)];
         ep_file_            = double_push_file(scratch_, m);
         scratch_.makeMove(m);
-        return true;
+        // see build_ep_hard: a move allowed in an impossible double check leaves the mover's king attacked
+        return !scratch_.isAttacked(scratch_.kingSq(~scratch_.sideToMove()), scratch_.sideToMove());
     }
 
     double terminal_edge_p     = 0.75;

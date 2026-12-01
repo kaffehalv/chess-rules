@@ -1,4 +1,5 @@
 #include <array>
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <cstring>
 #include <set>
@@ -174,4 +175,122 @@ TEST_CASE("a position without any pseudo-legal move still yields a resign exampl
     REQUIRE(examples.size() == 1);
     REQUIRE(examples[0].legal_kind == cr::RESIGN);
     REQUIRE(examples[0].legal() == cr::Code::resign());
+}
+
+namespace {
+
+std::array<std::uint64_t, cr::NUM_KINDS> kind_counts(const std::vector<cr::Example>& examples) {
+    std::array<std::uint64_t, cr::NUM_KINDS> counts{};
+    for (const cr::Example& example : examples) {
+        ++counts[example.legal_kind];
+    }
+    return counts;
+}
+
+std::array<std::uint64_t, cr::NUM_REASONS> reason_counts(const std::vector<cr::Example>& examples) {
+    std::array<std::uint64_t, cr::NUM_REASONS> counts{};
+    for (const cr::Example& example : examples) {
+        ++counts[example.illegal_reason];
+    }
+    return counts;
+}
+
+}  // namespace
+
+TEST_CASE("the weights of the legal kinds scale their number of examples", "[generator][weights]") {
+    cr::Config config = small_config(200, 31);
+    config.weights.set("kind", "castle_queen", 2);
+    config.weights.set("kind", "resign", 0.5);
+    config.weights.set("kind", "pawn_single", 0);
+    const auto examples = generate(config);
+    const auto counts   = kind_counts(examples);
+
+    REQUIRE(counts[cr::CASTLING_QUEENSIDE] == 400);
+    REQUIRE(counts[cr::RESIGN] == 100);
+    REQUIRE(counts[cr::PAWN_SINGLE] == 0);
+    REQUIRE(counts[cr::KNIGHT] == 200);
+    REQUIRE(examples.size() == 200 * 10 + 400 + 100);
+}
+
+TEST_CASE("an explicit quota replaces the base and the weights", "[generator][weights]") {
+    cr::Config config = small_config(200, 32);
+    config.weights.set("kind", "knight", 5);  // ignored: the quota is explicit
+    config.kind_quota.fill(120);
+    config.kind_quota[cr::ROOK] = 37;
+    const auto counts           = kind_counts(generate(config));
+
+    REQUIRE(counts[cr::ROOK] == 37);
+    REQUIRE(counts[cr::KNIGHT] == 120);
+    REQUIRE(counts[cr::KING] == 120);
+}
+
+TEST_CASE("the weights of the illegal reasons set their shares of the examples", "[generator][weights]") {
+    cr::Config config = small_config(300, 33);
+    config.weights.set("reason", "ks_pinned", 4);
+    config.weights.set("reason", "ks_unresolved_check", 3);
+    config.weights.set("reason", "geometry", 0);
+    const auto examples = generate(config);
+    const auto counts   = reason_counts(examples);
+    const double total  = static_cast<double>(examples.size());
+    const double weight = 4 + 3 + 12;  // 15 reasons, geometry removed: 12 of weight 1
+
+    REQUIRE(counts[cr::GEOMETRY] == 0);
+    REQUIRE(static_cast<double>(counts[cr::KS_PINNED]) == Catch::Approx(total * 4 / weight).epsilon(0.03));
+    REQUIRE(static_cast<double>(counts[cr::KS_UNRESOLVED_CHECK]) == Catch::Approx(total * 3 / weight).epsilon(0.03));
+    REQUIRE(static_cast<double>(counts[cr::BLOCKED]) == Catch::Approx(total / weight).epsilon(0.05));
+}
+
+TEST_CASE("the targets are recorded in the statistics", "[generator][weights]") {
+    cr::Config config = small_config(100, 34);
+    config.weights.set("kind", "knight", 3);
+    config.weights.set("reason", "ks_ep", 2);
+    cr::Shard shard(config);
+    std::vector<cr::Example> out;
+    shard.run(out);
+
+    REQUIRE(shard.stats().kind_target[cr::KNIGHT] == 300);
+    REQUIRE(shard.stats().kind[cr::KNIGHT] == 300);
+    double asked = 0;
+    for (const double n : shard.stats().reason_target) {
+        asked += n;
+    }
+    REQUIRE(asked == Catch::Approx(static_cast<double>(out.size())));
+    REQUIRE(shard.stats().reason_target[cr::KS_EP] == Catch::Approx(2 * shard.stats().reason_target[cr::BLOCKED]));
+}
+
+TEST_CASE("the weights are checked when the generator starts", "[generator][weights]") {
+    cr::Config config = small_config(100, 35);
+    for (int k = 0; k < cr::NUM_KINDS; ++k) {
+        config.weights.set("kind", cr::kind_name(k), 0);
+    }
+
+    REQUIRE_THROWS_AS(cr::Shard(config), std::invalid_argument);
+}
+
+TEST_CASE("the hard sources supply examples in an ordinary run", "[generator][hard]") {
+    cr::Shard shard(small_config(200, 36));
+    std::vector<cr::Example> out;
+    shard.run(out);
+
+    std::uint64_t hard_examples = 0;
+    for (int s = cr::Shard::DOUBLE_CHECK; s < cr::Shard::NUM_SOURCES; ++s) {
+        hard_examples += shard.stats().source_examples[s];
+    }
+    REQUIRE(hard_examples > 0);
+    REQUIRE(out.size() == 200 * cr::NUM_KINDS);
+}
+
+TEST_CASE("every record is consistent and the output is reproducible, hard positions included", "[generator][hard]") {
+    cr::Config config = small_config(250, 37);
+    const auto first  = generate(config);
+    const auto second = generate(config);
+
+    REQUIRE(first.size() == second.size());
+    REQUIRE(std::memcmp(first.data(), second.data(), first.size() * sizeof(cr::Example)) == 0);
+    for (const cr::Example& example : first) {
+        REQUIRE(__builtin_popcountll(example.bitboards[7] & example.bitboards[0]) == 1);
+        REQUIRE(__builtin_popcountll(example.bitboards[7] & example.bitboards[1]) == 1);
+        REQUIRE((example.bitboards[8] & ~example.bitboards[5]) == 0);  // castling rooks are rooks
+        REQUIRE(example.legal_move != example.illegal_move);
+    }
 }
