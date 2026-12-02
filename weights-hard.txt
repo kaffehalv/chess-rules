@@ -1,0 +1,12 @@
+# A tilt towards the buckets that decide whether a model really knows the rules.
+# Weights are relative: 1 is the size of an ordinary bucket. See "Weights and hard positions" in the README.
+
+reason ks_pinned           4
+reason ks_unresolved_check 3
+reason ks_castling         3
+reason ks_ep               2
+
+kind pawn_enpassant        2
+kind castle_king           2
+kind castle_queen          2
+kind king                  2

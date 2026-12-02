@@ -106,8 +106,10 @@ if(CR_BUILD_TESTS)
     list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
   endif()
 
-  add_executable(CR_tests tests/test_chess960.cpp tests/test_rules.cpp
-                          tests/test_builders.cpp tests/test_generator.cpp)
+  add_executable(
+    CR_tests
+    tests/test_chess960.cpp tests/test_rules.cpp tests/test_builders.cpp
+    tests/test_generator.cpp tests/test_weights.cpp)
   target_link_libraries(CR_tests PRIVATE CR_lib Catch2::Catch2WithMain)
   target_compile_options(CR_tests PRIVATE ${CR_WARNINGS} ${CR_SANITIZER_FLAGS})
   target_link_options(CR_tests PRIVATE ${CR_SANITIZER_FLAGS})

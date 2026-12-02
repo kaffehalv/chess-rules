@@ -22,7 +22,8 @@ constexpr std::uint64_t BACK_RANKS = 0xFF000000000000FFull;
 
 TEST_CASE("every builder produces valid positions", "[builders]") {
     const auto source = GENERATE(cr::Shard::SPARSE, cr::Shard::CASTLE, cr::Shard::EP, cr::Shard::PROMO, cr::Shard::PIN,
-                                 cr::Shard::TERMINAL);
+                                 cr::Shard::TERMINAL, cr::Shard::DOUBLE_CHECK, cr::Shard::DOUBLE_PIN,
+                                 cr::Shard::EP_HARD, cr::Shard::CASTLE_HARD);
     INFO("source: " << cr::Shard::source_name(source));
 
     cr::Shard shard(small_config(5));
@@ -43,10 +44,7 @@ TEST_CASE("every builder produces valid positions", "[builders]") {
             chess::attacks::king(board.kingSq(chess::Color::WHITE)).check(board.kingSq(chess::Color::BLACK).index()));
         REQUIRE((board.pieces(chess::PieceType::PAWN).getBits() & BACK_RANKS) == 0);
 
-        if (source != cr::Shard::TERMINAL) {
-            // the side that is not to move must not be in check (the terminal builder has already played its move)
-            REQUIRE_FALSE(board.isAttacked(board.kingSq(~stm), stm));
-        }
+        REQUIRE_FALSE(board.isAttacked(board.kingSq(~stm), stm));  // the side not to move is not in check
     }
 
     REQUIRE(built > MIN_BUILT);
@@ -157,4 +155,145 @@ TEST_CASE("the promotion builder produces promotions", "[builders]") {
     }
 
     REQUIRE(promotions > 1000);
+}
+
+namespace {
+
+// How many pieces of `color` are pinned to their king: taking one away lets a slider of the other side attack the
+// king. Computed from attack sets, independently of how the generator classifies illegal moves.
+int pinned_pieces(const chess::Board& board, const chess::Color color) {
+    using chess::PieceType;
+    const chess::Square king = board.kingSq(color);
+    const std::uint64_t occ  = board.occ().getBits();
+    const std::uint64_t own  = board.us(color).getBits();
+    const chess::Color enemy = ~color;
+    const std::uint64_t straight =
+        (board.pieces(PieceType::ROOK, enemy) | board.pieces(PieceType::QUEEN, enemy)).getBits();
+    const std::uint64_t diagonal =
+        (board.pieces(PieceType::BISHOP, enemy) | board.pieces(PieceType::QUEEN, enemy)).getBits();
+
+    const auto attackers = [&](const std::uint64_t blockers) {
+        return (chess::attacks::rook(king, chess::Bitboard(blockers)).getBits() & straight) |
+               (chess::attacks::bishop(king, chess::Bitboard(blockers)).getBits() & diagonal);
+    };
+    const std::uint64_t seen = attackers(occ);
+    int pinned               = 0;
+    for (int sq = 0; sq < 64; ++sq) {
+        if (((own >> sq) & 1) && sq != king.index()) {
+            pinned += (attackers(occ & ~(1ull << sq)) & ~seen) != 0;
+        }
+    }
+    return pinned;
+}
+
+}  // namespace
+
+TEST_CASE("the double check builder makes double checks in which only the king can move", "[builders]") {
+    cr::Shard shard(small_config(11));
+    int built = 0, trusted = 0, blockable = 0;
+
+    for (int i = 0; i < ATTEMPTS; ++i) {
+        if (!shard.build(cr::Shard::DOUBLE_CHECK)) {
+            continue;
+        }
+        ++built;
+        REQUIRE(shard.scratch_.checkers().count() == 2);
+
+        shard.an_.analyze_legal(shard.scratch_);
+        if (!shard.an_.trusted) {
+            continue;  // the library mishandles some double checks; the generator drops those
+        }
+        ++trusted;
+        for (const chess::Move m : shard.an_.legal) {
+            REQUIRE(shard.scratch_.at(m.from()).type() == chess::PieceType::KING);
+        }
+        shard.an_.analyze_pseudo(shard.scratch_);
+        blockable += !shard.an_.ks[cr::KS_UNRESOLVED_CHECK - cr::KS_FIRST].empty();
+    }
+
+    REQUIRE(built > MIN_BUILT);
+    REQUIRE(trusted > built * 8 / 10);
+    REQUIRE(blockable > trusted / 4);  // moves that capture or block one checker, which is not enough
+}
+
+TEST_CASE("the double pin builder pins two pieces to the king", "[builders]") {
+    cr::Shard shard(small_config(12));
+    int built = 0, with_check = 0;
+
+    for (int i = 0; i < ATTEMPTS; ++i) {
+        if (!shard.build(cr::Shard::DOUBLE_PIN)) {
+            continue;
+        }
+        ++built;
+        REQUIRE(pinned_pieces(shard.scratch_, shard.scratch_.sideToMove()) >= 2);
+        with_check += shard.scratch_.inCheck();
+    }
+
+    REQUIRE(built > MIN_BUILT);
+    REQUIRE(with_check > built / 10);  // the knight check variant
+}
+
+TEST_CASE("the hard en passant builder makes checks and pins around an en passant capture", "[builders]") {
+    cr::Shard shard(small_config(13));
+    int built = 0, checks = 0, pins = 0, capturable = 0;
+
+    for (int i = 0; i < ATTEMPTS; ++i) {
+        if (!shard.build(cr::Shard::EP_HARD)) {
+            continue;
+        }
+        ++built;
+        REQUIRE(shard.ep_file_ >= 0);
+        checks += shard.scratch_.inCheck();
+        pins += pinned_pieces(shard.scratch_, shard.scratch_.sideToMove()) >= 1;
+        shard.an_.analyze_legal(shard.scratch_);
+        capturable += shard.an_.kind_available(cr::PAWN_ENPASSANT);
+    }
+
+    REQUIRE(built > MIN_BUILT);
+    REQUIRE(checks > built / 4);      // the double push gives check
+    REQUIRE(pins > built / 4);        // the capturing pawn is pinned
+    REQUIRE(capturable > built / 5);  // and the capture is sometimes legal anyway
+}
+
+TEST_CASE("the hard castling builder makes castles that only a back rank attacker prevents", "[builders]") {
+    cr::Shard shard(small_config(14));
+    int built = 0, attacked = 0;
+
+    for (int i = 0; i < ATTEMPTS; ++i) {
+        if (!shard.build(cr::Shard::CASTLE_HARD)) {
+            continue;
+        }
+        ++built;
+        const cr::Example example =
+            cr::Shard::make_example(shard.scratch_, -1, cr::Code::resign(), cr::Code(0, 1), 0, 0);
+        REQUIRE((example.bitboards[8] & ~example.bitboards[5]) == 0);  // every castling right has its rook
+        REQUIRE(example.bitboards[8] != 0);
+
+        shard.an_.analyze_legal(shard.scratch_);
+        shard.an_.analyze_pseudo(shard.scratch_);
+        attacked += !shard.an_.ks[cr::KS_CASTLING - cr::KS_FIRST].empty();
+    }
+
+    REQUIRE(built > MIN_BUILT / 2);
+    REQUIRE(attacked > built / 3);
+}
+
+TEST_CASE("builders that play a move never leave the mover's king attacked", "[builders]") {
+    // The library mishandles some impossible double checks and then allows a move that does not resolve them. That
+    // is rare (about 1 in 10000 builds), so this needs many builds.
+    const auto source = GENERATE(cr::Shard::EP, cr::Shard::EP_HARD, cr::Shard::TERMINAL);
+    INFO("source: " << cr::Shard::source_name(source));
+    cr::Shard shard(small_config(15));
+    int built = 0;
+
+    for (int i = 0; i < 300000; ++i) {
+        if (!shard.build(source)) {
+            continue;
+        }
+        ++built;
+        const chess::Board& board = shard.scratch_;
+        REQUIRE_FALSE(board.isAttacked(board.kingSq(~board.sideToMove()), board.sideToMove()));
+    }
+
+    REQUIRE(built > MIN_BUILT);
 }
