@@ -153,6 +153,9 @@ def castling_geometry_ok(board, king_sq, rook_sq):
         return False
     if chess.square_rank(king_sq) != back or chess.square_rank(rook_sq) != back:
         return False
+    # Chess960: a rook pinned along the back rank may not castle
+    if board.chess960 and board.is_pinned(board.turn, rook_sq):
+        return False
     a_side = rook_sq < king_sq
     king_to = chess.square(2 if a_side else 6, back)
     rook_to = chess.square(3 if a_side else 5, back)
@@ -344,6 +347,16 @@ def check_illegal_move(rec, board, legal_set):
     return [], None
 
 
+def check_piece_count(board):
+    """Both sides may not have more than 16 pieces."""
+    problems = []
+    for color, name in ((chess.WHITE, "white"), (chess.BLACK, "black")):
+        count = bin(board.occupied_co[color]).count("1")
+        if count > 16:
+            problems.append(f"{name} has {count} pieces")
+    return problems
+
+
 def check_en_passant(board):
     """Check that a recorded double push has the pusher's pawn in front of the file."""
     if board.ep_square is None:
@@ -411,6 +424,7 @@ def audit_sample(data, sample, seed):
         illegal_problems, pair = check_illegal_move(rec, board, legal_set)
         found += illegal_problems
         found += check_en_passant(board)
+        found += check_piece_count(board)
         if pair is not None:
             confusion[pair] += 1
 

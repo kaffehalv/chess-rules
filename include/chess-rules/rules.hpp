@@ -313,6 +313,7 @@ inline void generate_pseudolegal(const chess::Board& board, MoveBuf& moves) {
 
     const auto rights = board.castlingRights();
     if (rights.has(us) && Square::back_rank(king_sq, us)) {
+        const auto pinned = board.pinned();
         for (const auto side : {Board::CastlingRights::Side::KING_SIDE, Board::CastlingRights::Side::QUEEN_SIDE}) {
             if (!rights.has(us, side)) {
                 continue;
@@ -322,6 +323,10 @@ inline void generate_pseudolegal(const chess::Board& board, MoveBuf& moves) {
                 continue;
             }
             const Square rook_sq = Square(rights.getRookFile(us, side), king_sq.rank());
+            // Chess960: the castling rook must not be pinned along the back rank
+            if (board.chess960() && (pinned & Bitboard::fromSquare(rook_sq))) {
+                continue;
+            }
             moves.add(Move::make<Move::CASTLING>(king_sq, rook_sq));
         }
     }

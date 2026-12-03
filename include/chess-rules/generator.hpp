@@ -12,6 +12,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <unordered_set>
 
 #include "chess-rules/chess960.hpp"
 #include "chess-rules/rules.hpp"
@@ -285,6 +286,7 @@ class Shard {
     int play_ep_            = -1;
     std::uint32_t play_ply_ = 0;
     bool game_active_       = false;
+    std::unordered_set<std::uint64_t> seen_;  // hashes of records already emitted in this shard
 
     // ------------------------------------------------------------------ quotas and scheduling
     //
@@ -595,7 +597,12 @@ class Shard {
                     const auto& moves = an_.by_kind[kind];
                     legal             = Code::of(moves[rng_.below(static_cast<std::uint32_t>(moves.size()))]);
                 }
-                out.push_back(make_example(b, ep_file, legal, *c, kind, reason));
+                const Example e = make_example(b, ep_file, legal, *c, kind, reason);
+                const std::uint64_t h = hash_example(e);
+                if (!seen_.insert(h).second) {
+                    return false;  // this exact record was emitted earlier
+                }
+                out.push_back(e);
                 ++stats_.kind[kind];
                 ++stats_.reason[reason];
                 ++stats_.joint[kind][reason];
@@ -604,6 +611,16 @@ class Shard {
         }
         ++stats_.rejected_no_illegal;
         return false;
+    }
+
+    static std::uint64_t hash_example(const Example& e) {
+        const auto* p = reinterpret_cast<const unsigned char*>(&e);
+        std::uint64_t h = 0xcbf29ce484222325ull;
+        for (std::size_t i = 0; i < sizeof(e); ++i) {
+            h ^= p[i];
+            h *= 0x100000001b3ull;
+        }
+        return h;
     }
 
     static Example make_example(const chess::Board& b, int ep_file, Code legal, Code illegal, int kind, int reason) {
@@ -1037,20 +1054,50 @@ class Shard {
             }
         }
 
+        // a few extras and attackers, but never with more than 16 pieces a side
+        int white_left = 16 - count_color(g, true);
+        int black_left = 16 - count_color(g, false);
         const int extras = rng_.range(0, 4);
         for (int i = 0; i < extras; ++i) {
-            place_random_piece(g, rng_.chance(0.5));
+            const bool extra_white = rng_.chance(0.5);
+            if (extra_white ? white_left <= 0 : black_left <= 0) {
+                continue;
+            }
+            if (extra_white) {
+                --white_left;
+            } else {
+                --black_left;
+            }
+            if (!place_random_piece(g, extra_white)) {
+                if (extra_white) {
+                    ++white_left;
+                } else {
+                    ++black_left;
+                }
+            }
         }
         if (rng_.chance(0.6)) {
             const int attackers = rng_.range(1, 2);
             for (int i = 0; i < attackers; ++i) {
-                const bool white = rng_.chance(0.5);
-                const char ch    = "RQB"[rng_.below(3)];
+                const bool white_attacker = rng_.chance(0.5);
+                const char ch             = "RQB"[rng_.below(3)];
+                if (white_attacker ? white_left <= 0 : black_left <= 0) {
+                    continue;
+                }
+                bool placed = false;
                 for (int t = 0; t < 20; ++t) {
                     const int sq = rng_.range(1, 6) * 8 + static_cast<int>(rng_.below(8));
                     if (g.empty(sq)) {
-                        g.put(sq, white ? ch : static_cast<char>(ch - 'A' + 'a'));
+                        g.put(sq, white_attacker ? ch : static_cast<char>(ch - 'A' + 'a'));
+                        placed     = true;
                         break;
+                    }
+                }
+                if (placed) {
+                    if (white_attacker) {
+                        --white_left;
+                    } else {
+                        --black_left;
                     }
                 }
             }
@@ -1282,6 +1329,21 @@ class Shard {
         return len;
     }
 
+    // How many (non-marker) pieces of the given colour are on the grid.
+    static int count_color(const Grid& g, const bool white) {
+        int n = 0;
+        for (const char ch : g.c) {
+            if (ch == 0 || ch == '*') {
+                continue;
+            }
+            const bool upper = ch >= 'A' && ch <= 'Z';
+            if (upper == white) {
+                ++n;
+            }
+        }
+        return n;
+    }
+
     // '*' marks squares that must stay empty while pieces are added to a grid; this turns the marks into empty squares.
     static void clear_markers(Grid& g) {
         g.occ = 0;
@@ -1507,10 +1569,11 @@ class Shard {
         return false;
     }
 
-    // Chess960 castling with an enemy rook or queen on the back rank, outside the castling rook. While the rook is
-    // there it shields the squares behind it, so the king is not in check; once it has moved the king's destination
-    // may be attacked. Everything between the king, the rook and their destinations is empty, so the castle is
-    // illegal only because of that attack. Needs a start position in which the rook does not stand on the edge.
+    // Chess960 castling in which an enemy rook or queen on the back rank pins the castling rook along the
+    // back rank: while the rook is there it shields the squares behind it, so the king is not in check, and
+    // once it has moved the king's destination may be attacked. The castle is illegal because the pinned rook
+    // may not castle. Everything between the king, the rook and their destinations is empty. Needs a start
+    // position in which the rook does not stand on the edge.
     bool build_castle_hard() {
         const std::string fen = chess960_fen(pick_start());
         Grid g                = grid_from_placement(fen.substr(0, fen.find(' ')));
@@ -1538,11 +1601,32 @@ class Shard {
         const int attacker = side == 0 ? rng_.range(0, rf - 1) : rng_.range(rf + 1, 7);
         const int lo       = std::min({king_file, rf, king_dest, rook_dest, attacker});
         const int hi       = std::max({king_file, rf, king_dest, rook_dest, attacker});
+        const int other    = rook_file[1 - side];
+        if (other >= lo && other <= hi) {
+            // the other rook would be on the path or on the attacker's line; silently removing it would
+            // lose a rook the position is supposed to keep
+            return false;
+        }
         for (int f = lo; f <= hi; ++f) {
-            if (f != king_file && f != rf) {
+            if (f != king_file && f != rf && f != other) {
                 g.remove(base + f);  // the path is free, and so is the line between the attacker and the rook
             }
         }
+        // the enemy slider is an extra enemy piece: prune one enemy pawn so the enemy stays within 16 pieces
+        const int enemy_pawn_rank = white ? 6 : 1;
+        const int enemy_pawn      = white ? 'p' : 'P';
+        std::vector<int> enemy_pawns;
+        for (int f = 0; f < 8; ++f) {
+            const int sq = enemy_pawn_rank * 8 + f;
+            if (g.c[sq] == enemy_pawn) {
+                enemy_pawns.push_back(sq);
+            }
+        }
+        if (enemy_pawns.empty()) {
+            return false;
+        }
+        g.remove(enemy_pawns[rng_.below(static_cast<std::uint32_t>(enemy_pawns.size()))]);
+
         g.put(base + attacker, as_color(rng_.chance(0.5) ? 'R' : 'Q', !white));
         for (int f = lo; f <= hi; ++f) {
             if (g.empty(base + f)) {
@@ -1550,18 +1634,55 @@ class Shard {
             }
         }
 
-        const int n = rng_.range(0, 3);
+        // a few extras, but never with more than 16 pieces a side
+        int stm_left  = 16 - count_color(g, white);
+        int opp_left  = 16 - count_color(g, !white);
+        const int n   = rng_.range(0, 3);
         for (int i = 0; i < n; ++i) {
-            place_random_piece(g, rng_.chance(0.5));
+            const bool extra_white = rng_.chance(0.5);
+            if (extra_white == white) {
+                if (stm_left <= 0) {
+                    continue;
+                }
+                --stm_left;
+            } else {
+                if (opp_left <= 0) {
+                    continue;
+                }
+                --opp_left;
+            }
+            if (!place_random_piece(g, extra_white)) {
+                if (extra_white == white) {
+                    ++stm_left;
+                } else {
+                    ++opp_left;
+                }
+            }
         }
         clear_markers(g);
 
         std::string castling(1, static_cast<char>((white ? 'A' : 'a') + rf));
-        const int other = rook_file[1 - side];
         if (other >= 0 && g.c[base + other] == as_color('R', white) && rng_.chance(0.5)) {  // not removed above
             castling += static_cast<char>((white ? 'A' : 'a') + other);
         }
-        return load(g, white, castling);
+        if (!load(g, white, castling)) {
+            return false;
+        }
+        // the intended scenario: the king is not in check, and the target castle is illegal because of the
+        // back-rank attacker (the extras must not make the castle illegal for a different reason)
+        if (scratch_.inCheck()) {
+            return false;
+        }
+        const chess::Square king_sq(base + king_file);
+        const chess::Square rook_sq(base + rf);
+        chess::Movelist legal;
+        chess::movegen::legalmoves(legal, scratch_);
+        for (const chess::Move m : legal) {
+            if (m.typeOf() == chess::Move::CASTLING && m.from() == king_sq && m.to() == rook_sq) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // A position in which the side to move has no legal move: a position with a heavily armed side plus one

@@ -12,11 +12,14 @@ whatever device they are on, normally the GPU, so a batch of 8192 examples costs
             batch = unpack(raw.to(device, non_blocking=True), resign_prob=0.1)
             ...
 
-Shuffling: chess-rules writes its files already shuffled. Every epoch the batch
-boundaries are shifted by a random offset and the batches are visited in a
-random order, so batches change from epoch to epoch without any random access
-to the file. Everything is a pure function of (seed, epoch), which makes runs
-reproducible and lets persistent workers and resumed runs agree.
+Shuffling: chess-rules writes its files already shuffled. Every epoch the file is
+rotated by a random offset and the batches are visited in a random order, so the
+batches change from epoch to epoch without any random access to the file. With the
+default `drop_last=True` the last partial batch is dropped: the skipped tail is
+different every epoch (it rotates), so no record is skipped permanently. With
+`drop_last=False` the last batch is smaller and every record is seen exactly once.
+Everything is a pure function of (seed, epoch), which makes runs reproducible and
+lets persistent workers and resumed runs agree.
 
 Layout of the tensors: `unpack` gives 8x8 planes seen from the side to move. The
 board is mirrored vertically and the colours are swapped when black is to move, so
@@ -152,9 +155,6 @@ class ChessRulesDataset(Dataset):
         if not 0 < batch_size <= self.num_records:
             message = f"batch size {batch_size} does not fit {self.num_records} records"
             raise ValueError(message)
-        if not drop_last and shuffle:
-            message = "a partial last batch needs shuffle=False"
-            raise ValueError(message)
         self.batch_size = batch_size
         self.shuffle = shuffle
         self.drop_last = drop_last
@@ -163,12 +163,15 @@ class ChessRulesDataset(Dataset):
         self._plan = None  # (epoch, offset, order) of the last epoch asked for
 
     def __len__(self):
-        """Return the batches per epoch (shuffling may lose one to the offset)."""
-        if self.shuffle:
-            return (self.num_records - (self.batch_size - 1)) // self.batch_size
+        """Return the batches per epoch.
+
+        With drop_last=False the last batch is smaller and the epoch covers every
+        record exactly once. With drop_last=True the last batch is dropped: the tail
+        records are skipped that epoch, but the file is rotated every epoch, so no
+        record is skipped permanently.
+        """
         if self.drop_last:
             return self.num_records // self.batch_size
-        # the last batch may be smaller
         return (self.num_records + self.batch_size - 1) // self.batch_size
 
     def __getitem__(self, index):
@@ -176,19 +179,33 @@ class ChessRulesDataset(Dataset):
         if not 0 <= k < len(self):
             raise IndexError(k)
         offset, order = self.plan(epoch)
-        start = offset + int(order[k]) * self.batch_size
-        rows = self._open()[start : start + self.batch_size]
+        x = int(order[k]) * self.batch_size
+        size = min(self.batch_size, self.num_records - x)
+        start = (x + offset) % self.num_records
+        records = self._open()
+        if start + size <= self.num_records:
+            rows = records[start : start + size]
+        else:
+            rows = np.concatenate(
+                [records[start:], records[: start + size - self.num_records]]
+            )
         # copy out of the read-only memory map so that the tensor owns its memory
         raw = np.array(rows.view(np.uint8).reshape(-1, RECORD_BYTES))
         return torch.from_numpy(raw)
 
     def plan(self, epoch):
-        """Return the offset of the first batch and the order of the batches."""
+        """Return the rotation offset of the file and the order of the batches.
+
+        The file is rotated by a random offset every epoch, so the batches contain
+        different records every epoch -- including the tail that is dropped every
+        epoch -- and the visit order is random as well. Both are a pure function of
+        (seed, epoch).
+        """
         if self._plan is not None and self._plan[0] == epoch:
             return self._plan[1], self._plan[2]
         if self.shuffle:
             rng = np.random.default_rng([self.seed, epoch])
-            offset = int(rng.integers(0, self.batch_size))
+            offset = int(rng.integers(0, self.num_records))
             order = rng.permutation(len(self))
         else:
             offset = 0
@@ -258,8 +275,9 @@ def make_loader(
     Every iteration of the loader is one epoch, and the next iteration is the
     next epoch. Pass `start_epoch` to continue a run. The loader never
     collates, shuffles or batches by itself: that is all done by the dataset.
-    `drop_last=False` (with `shuffle=False`) keeps the smaller last batch, so that
-    an evaluation sees every record.
+    `drop_last=False` keeps the smaller last batch, so that an epoch sees every
+    record exactly once (shuffling rotates the file, so the skipped records are
+    different in every epoch).
     """
     dataset = ChessRulesDataset(
         path, batch_size, shuffle=shuffle, seed=seed, drop_last=drop_last
@@ -311,8 +329,16 @@ def choose_legal_slot(legal_code, illegal_code, resign_prob, illegal_prob, gener
     augmented = torch.zeros(n, dtype=torch.bool, device=device)
     legal_from_illegal = torch.zeros(n, dtype=torch.bool, device=device)
     if resign_prob > 0:
-        chosen = torch.rand(n, generator=generator, device=device) < resign_prob
-        use_illegal = torch.rand(n, generator=generator, device=device) < illegal_prob
+        if generator is not None and generator.device != device:
+            # a generator cannot draw on a batch that lives on another device: draw on
+            # the generator's device and move the small result over
+            chosen = torch.rand(n, generator=generator) < resign_prob
+            use_illegal = torch.rand(n, generator=generator) < illegal_prob
+            chosen = chosen.to(device)
+            use_illegal = use_illegal.to(device)
+        else:
+            chosen = torch.rand(n, generator=generator, device=device) < resign_prob
+            use_illegal = torch.rand(n, generator=generator, device=device) < illegal_prob
         legal_from_illegal = chosen & use_illegal
         # a legal move that already is a resign stays as it is
         augmented = chosen & (use_illegal | (legal_code != RESIGN_CODE))

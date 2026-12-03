@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <charconv>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -72,17 +73,55 @@ Args parse_args(int argc, char** argv) {
             return argv[++i];
         };
 
+        // Reads a value and checks that it is a full number (nothing left over), so that e.g. "1.5" is not
+        // silently truncated to "1" for an integer option.
+        auto parse_u64 = [&](const char* what) -> std::uint64_t {
+            const std::string value = next();
+            std::uint64_t v = 0;
+            const char* first = value.c_str();
+            const char* last  = first + value.size();
+            const auto res    = std::from_chars(first, last, v);
+            if (res.ec != std::errc() || res.ptr != last) {
+                exit_with_message((std::string("invalid number for ") + what + ": " + value).c_str());
+            }
+            return v;
+        };
+        auto parse_i32 = [&](const char* what) -> int {
+            const std::string value = next();
+            int v = 0;
+            const char* first = value.c_str();
+            const char* last  = first + value.size();
+            const auto res    = std::from_chars(first, last, v);
+            if (res.ec != std::errc() || res.ptr != last) {
+                exit_with_message((std::string("invalid number for ") + what + ": " + value).c_str());
+            }
+            return v;
+        };
+        auto parse_number = [&](const char* what) -> double {
+            const std::string value = next();
+            std::size_t end         = 0;
+            try {
+                const double v = std::stod(value, &end);
+                if (end != value.size()) {
+                    throw std::invalid_argument("trailing junk");
+                }
+                return v;
+            } catch (const std::exception&) {
+                exit_with_message((std::string("invalid number for ") + what + ": " + value).c_str());
+            }
+        };
+
         if (a == "--out") {
             args.out_path = next();
         } else if (a == "--dir") {
             dir = next();
         } else if (a == "--samples-per-kind") {
-            args.per_kind = std::stoull(next());
+            args.per_kind = parse_u64("--samples-per-kind");
         } else if (a == "--seed") {
-            args.seed = std::stoull(next());
+            args.seed = parse_u64("--seed");
             user_seed = true;
         } else if (a == "--threads") {
-            args.threads = std::max(1, std::stoi(next()));
+            args.threads = std::max(1, parse_i32("--threads"));
         } else if (a == "--split") {
             const std::string v = next();
             args.split          = v == "train" ? 0 : (v == "eval" ? 1 : (v == "test" ? 2 : -1));
@@ -97,7 +136,7 @@ Args parse_args(int argc, char** argv) {
                 exit_with_message("variant must be standard, 960 or mixed");
             }
         } else if (a == "--min-play-share") {
-            args.play_share = std::stod(next());
+            args.play_share = parse_number("--min-play-share");
         } else if (a == "--kind-weight" || a == "--reason-weight" || a == "--weights") {
             const std::string value = next();
             try {
@@ -212,11 +251,18 @@ void write_bin(const std::filesystem::path& path, const std::vector<cr::Example>
     }
     f.write(reinterpret_cast<const char*>(examples.data()),
             static_cast<std::streamsize>(examples.size() * sizeof(cr::Example)));
+    f.flush();
+    if (!f) {
+        exit_with_message("cannot write output file");
+    }
 }
 
 void write_json(const std::filesystem::path& path, const Args& args, const cr::Stats stats,
                 const std::size_t num_examples, const double secs) {
     std::ofstream j(path);
+    if (!j) {
+        exit_with_message("cannot open output file");
+    }
     j << "{\n  \"record_bytes\": 80,\n  \"examples\": " << num_examples << ",\n  \"seed\": " << args.seed
       << ",\n  \"split\": \""
       << (args.split == 0   ? "train"
@@ -273,6 +319,10 @@ void write_json(const std::filesystem::path& path, const Args& args, const cr::S
         j << (s ? ", " : "") << "\"" << cr::Shard::source_name(s) << "\": " << stats.source_examples[s];
     }
     j << "}\n}\n";
+    j.flush();
+    if (!j) {
+        exit_with_message("cannot write output file");
+    }
 }
 
 // What the weights asked for against what the sources could supply. The legal kinds always get exactly their
@@ -295,7 +345,12 @@ void report_supply(const cr::Stats& stats) {
 }
 
 int main(int argc, char** argv) {
-    Args args = parse_args(argc, argv);
+    Args args;
+    try {
+        args = parse_args(argc, argv);
+    } catch (const std::exception& e) {
+        exit_with_message(e.what());
+    }
 
     const auto t0                = std::chrono::steady_clock::now();
     const auto [examples, stats] = run(args);
