@@ -268,18 +268,34 @@ def test_sampler_splits_an_epoch_between_ranks(tmp_path):
         write_records(tmp_path / "d.bin", 500), 50, shuffle=False
     )
 
+    # 10 batches, 3 ranks: every rank gets 3 batches, so no rank waits for another in DDP
     parts = [list(cr.EpochSampler(dataset, rank=r, world_size=3)) for r in range(3)]
-    assert sorted(item for part in parts for item in part) == [
-        (0, k) for k in range(10)
-    ]
+    assert [len(part) for part in parts] == [3, 3, 3]
     assert [len(cr.EpochSampler(dataset, rank=r, world_size=3)) for r in range(3)] == [
-        4,
+        3,
         3,
         3,
     ]
+    items = sorted(item for part in parts for item in part)
+    assert len(set(items)) == len(items) == 9  # one batch left out, none twice
 
     with pytest.raises(ValueError, match="rank"):
         cr.EpochSampler(dataset, rank=3, world_size=3)
+    with pytest.raises(ValueError, match="processes"):
+        cr.EpochSampler(dataset, rank=0, world_size=11)
+
+
+def test_sampler_pads_ranks_when_every_batch_is_kept(tmp_path):
+    dataset = cr.ChessRulesDataset(
+        write_records(tmp_path / "d.bin", 500), 50, shuffle=False, drop_last=False
+    )
+
+    # 10 batches, 4 ranks: 3 batches each, every batch at least once, two of them twice
+    parts = [list(cr.EpochSampler(dataset, rank=r, world_size=4)) for r in range(4)]
+    assert [len(part) for part in parts] == [3, 3, 3, 3]
+    items = [item for part in parts for item in part]
+    assert sorted(set(items)) == [(0, k) for k in range(10)]
+    assert len(items) == 12
 
 
 @pytest.mark.parametrize("num_workers", [0, 2])

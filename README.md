@@ -43,6 +43,13 @@ build/chess-rules --dir data --split eval  --samples-per-kind 10000
 build/chess-rules --dir data --split test  --samples-per-kind 10000
 ```
 
+The work is split into a fixed number of partitions (at most 64) that the threads take in turn, so the output depends
+on the seed and not on `--threads`: the same command gives the same file on any machine. No record occurs twice: a
+record that an earlier partition already made is replaced by a new one.
+
+A position belongs to exactly one split. The split is decided by the position as the network sees it, from the side to
+move, so a position and its colour-mirrored twin (the same tensors) are always in the same split.
+
 ## Weights and hard positions
 
 By default every legal kind gets `--samples-per-kind` examples and every illegal reason gets the same share of the
@@ -51,7 +58,7 @@ total. Both can be changed, for example to build an evaluation set that is harde
 ```shell
 build/chess-rules --dir data --split eval --samples-per-kind 100000 \
     --reason-weight ks_pinned=4,ks_unresolved_check=3 --kind-weight pawn_enpassant=2
-build/chess-rules --dir data --split eval --samples-per-kind 100000 --weights tools/weights-hard.txt
+build/chess-rules --dir data --split eval --samples-per-kind 100000 --weights weights-hard.txt
 ```
 
 - **`--kind-weight NAME=W`:** the size of a legal kind relative to `--samples-per-kind`. Weight 2 gives twice the
@@ -66,8 +73,8 @@ Besides random play and random boards, the generator builds positions that rando
 model that only knows the common cases goes wrong. They are always part of the data, and the scheduler uses them for
 the buckets they can fill: double checks (capturing or blocking one checker does not help), two pieces pinned along
 different lines, en passant where the double push gives check or the capturing pawn is pinned, and Chess960 castling in
-which a rook or queen on the back rank pins the castling rook -- the castle is illegal because the pinned rook
-may not castle.
+which a rook or queen on the back rank pins the castling rook -- the castle is illegal because, once the rook has
+moved, the king stands in check on its destination (`ks_castling`).
 
 The `.json` next to the data records the weights, the counts that were asked for (`kinds_asked`, `reasons_asked`) next
 to the counts that were made (`kinds`, `reasons`), and the examples per source.
@@ -126,7 +133,10 @@ for epoch in range(epochs):                                            # one ite
   the epochs, and `start_epoch=` resumes a run. With `drop_last=True` (the default) the last partial batch is
   dropped: the skipped tail is different every epoch, so no record is skipped permanently. With `drop_last=False`
   every record is seen exactly once per epoch, with a smaller last batch.
-- **Distributed:** `rank=` and `world_size=` give every process its own share of every epoch.
+- **Distributed:** `rank=` and `world_size=` give every process its own share of every epoch, and every process the
+  same number of batches, so that no process waits for the others in a collective. With `drop_last=True` the
+  batches that do not divide evenly are left out of that epoch; with `drop_last=False` a few batches are visited
+  twice instead.
 - **Evaluation:** `shuffle=False, drop_last=False` visits every record once, in file order, with a smaller last batch.
   By default the last partial batch is dropped.
 
@@ -179,6 +189,6 @@ row.
 
 This is a complete rewrite, by Claude, of my previous code hosted at [Codeberg](https://codeberg.org/).
 The old version was based on random play and checking which types of moves were present.
-But e.g. en passant discovered checks do not arise very often. It was there fore not very efficient.
+But e.g. en passant discovered checks do not arise very often. It was therefore not very efficient.
 So after discussing with Claude I let it rewrite it.
 Due to Codebergs strict no-LLM policy I migrated the data generation code to this repo.

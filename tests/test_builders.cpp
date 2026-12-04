@@ -278,12 +278,19 @@ TEST_CASE("the hard castling builder pins the castling rook along the back rank"
         REQUIRE(shard.scratch_.us(chess::Color::WHITE).count() <= 16);
         REQUIRE(shard.scratch_.us(chess::Color::BLACK).count() <= 16);
 
-        // the pinned rook's castle is not a legal move, and the position offers it back as illegal
-        offered += shard.propose(cr::CASTLING_RULE, shard.scratch_).has_value();
+        // the pinned rook's castle is not a legal move: the king would end in check, a king safety violation
+        shard.an_.analyze_legal(shard.scratch_);
+        shard.an_.analyze_pseudo(shard.scratch_);
+        bool pinned_castle = false;
+        for (const cr::Code castle : shard.an_.ks[cr::KS_CASTLING - cr::KS_FIRST]) {
+            pinned_castle |= cr::classify(shard.scratch_, shard.an_, castle) == cr::KS_CASTLING;
+        }
+        REQUIRE(pinned_castle);
+        offered += shard.propose(cr::KS_CASTLING, shard.scratch_).has_value();
     }
 
     REQUIRE(built > MIN_BUILT / 2);
-    REQUIRE(offered > built / 3);
+    REQUIRE(offered == built);
 }
 
 TEST_CASE("builders that play a move never leave the mover's king attacked", "[builders]") {

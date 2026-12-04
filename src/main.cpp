@@ -14,6 +14,7 @@
 #include <iostream>
 #include <charconv>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -33,7 +34,8 @@
            "  --out                          filename (default <split>.bin)\n"
            "  --dir                          directory (not used if --out is set)\n"
            "  --variant standard|960|mixed   start positions (default mixed)\n"
-           "  --threads T                    independent shards (default: hardware threads)\n"
+           "  --threads T                    worker threads (default: hardware threads, at most 64); the output\n"
+           "                                 is the same with any number of threads\n"
            "  --seed S                       (default [train, eval, test] = [1, 2, 3])\n"
            "  --min-play-share X             minimum share of iterations on plain random play (default 0.25)\n"
            "  --kind-weight NAME=W[,NAME=W]  size of legal kinds relative to samples-per-kind (default 1, 0 = none)\n"
@@ -137,6 +139,14 @@ Args parse_args(int argc, char** argv) {
             }
         } else if (a == "--min-play-share") {
             args.play_share = parse_number("--min-play-share");
+            // sparse boards keep their own minimum share, so random play can have at most the rest
+            const double sparse = cr::Config{}.min_sparse_share;
+            if (!(args.play_share >= 0) || !(args.play_share + sparse < 1)) {
+                std::ostringstream msg;
+                msg << "--min-play-share must be >= 0 and below " << 1 - sparse << " (sparse boards keep a share of "
+                    << sparse << ")";
+                exit_with_message(msg.str().c_str());
+            }
         } else if (a == "--kind-weight" || a == "--reason-weight" || a == "--weights") {
             const std::string value = next();
             try {
@@ -181,58 +191,35 @@ Args parse_args(int argc, char** argv) {
                                   .replace_extension("bin");
     }
 
-    // every shard needs a share of the largest legal kind
-    const cr::KindQuota quota   = args.weights.quota(args.per_kind);
-    const std::uint64_t largest = *std::max_element(quota.begin(), quota.end());
-    if (largest == 0) {
+    const cr::KindQuota quota = args.weights.quota(args.per_kind);
+    if (*std::max_element(quota.begin(), quota.end()) == 0) {
         exit_with_message("the weights leave no examples");
     }
-    args.threads = static_cast<int>(std::min<std::uint64_t>(args.threads, largest));
+    args.threads = std::min(args.threads, cr::MAX_PARTITIONS);
 
     return args;
 }
 
-std::pair<std::vector<cr::Example>, cr::Stats> run(const Args& args) {
-    const auto starts = cr::split_chess960_starts(0)[args.split];
-    const auto quota  = args.weights.quota(args.per_kind);  // examples per legal kind, shared out over the shards
+struct Result {
+    std::vector<cr::Example> examples;
+    cr::Stats stats;
+    int partitions = 0;
+};
 
-    std::vector<std::vector<cr::Example>> parts(args.threads);
-    std::vector<cr::Stats> stats(args.threads);
-    std::vector<std::thread> pool;
-    for (int t = 0; t < args.threads; ++t) {
-        pool.emplace_back([&, t] {
-            cr::Config cfg;
-            cfg.kind_target =
-                args.per_kind / args.threads + (static_cast<std::uint64_t>(t) < args.per_kind % args.threads ? 1 : 0);
-            for (int k = 0; k < cr::NUM_KINDS; ++k) {
-                const auto threads = static_cast<std::uint64_t>(args.threads);
-                cfg.kind_quota[k]  = quota[k] / threads + (static_cast<std::uint64_t>(t) < quota[k] % threads ? 1 : 0);
-            }
-            cfg.weights = args.weights;
-            cfg.seed    = args.seed * 0x9E3779B97F4A7C15ull + static_cast<std::uint64_t>(t) * 0xD1B54A32D192ED03ull + 1;
-            cfg.split   = args.split;
-            cfg.variant = args.variant;
-            cfg.starts  = starts;
-            cfg.min_play_share = args.play_share;
-            cfg.verbose        = args.verbose && t == 0;
-            cr::Shard shard(cfg);
-            shard.run(parts[t]);
-            stats[t] = shard.stats();
-        });
-    }
+Result run(const Args& args) {
+    cr::Config job;
+    job.kind_quota     = args.weights.quota(args.per_kind);
+    job.weights        = args.weights;
+    job.seed           = args.seed;
+    job.split          = args.split;
+    job.variant        = args.variant;
+    job.starts         = cr::split_chess960_starts(0)[args.split];
+    job.min_play_share = args.play_share;
+    job.verbose        = args.verbose;
 
-    for (auto& th : pool) {
-        th.join();
-    }
-
-    std::vector<cr::Example> all;
-    all.reserve(std::accumulate(quota.begin(), quota.end(), std::uint64_t{0}));
-    cr::Stats total;
-    for (int t = 0; t < args.threads; ++t) {
-        all.insert(all.end(), parts[t].begin(), parts[t].end());
-        total.merge(stats[t]);
-        std::vector<cr::Example>().swap(parts[t]);
-    }
+    // the partitions do not depend on --threads, so neither does the output
+    cr::Dataset d = cr::generate_dataset(job, args.threads);
+    std::vector<cr::Example>& all = d.examples;
 
     if (args.shuffle) {
         cr::Rng rng(args.seed ^ 0xABCDEF);
@@ -241,7 +228,7 @@ std::pair<std::vector<cr::Example>, cr::Stats> run(const Args& args) {
         }
     }
 
-    return {all, total};
+    return {std::move(all), d.stats, d.partitions};
 }
 
 void write_bin(const std::filesystem::path& path, const std::vector<cr::Example>& examples) {
@@ -257,7 +244,7 @@ void write_bin(const std::filesystem::path& path, const std::vector<cr::Example>
     }
 }
 
-void write_json(const std::filesystem::path& path, const Args& args, const cr::Stats stats,
+void write_json(const std::filesystem::path& path, const Args& args, const cr::Stats& stats, const int partitions,
                 const std::size_t num_examples, const double secs) {
     std::ofstream j(path);
     if (!j) {
@@ -272,7 +259,8 @@ void write_json(const std::filesystem::path& path, const Args& args, const cr::S
       << (args.variant == cr::Variant::STANDARD   ? "standard"
           : args.variant == cr::Variant::CHESS960 ? "960"
                                                   : "mixed")
-      << "\",\n  \"threads\": " << args.threads << ",\n  \"seconds\": " << secs << ",\n";
+      << "\",\n  \"threads\": " << args.threads << ",\n  \"partitions\": " << partitions
+      << ",\n  \"seconds\": " << secs << ",\n";
     j << "  \"layout\": {\n"
          "    \"bitboards\": \"uint64[9]: white, black, pawns, knights, bishops, rooks, queens, kings, castling rooks; "
          "bit i = square i, a1 = 0, h1 = 7, a8 = 56\",\n"
@@ -353,13 +341,15 @@ int main(int argc, char** argv) {
     }
 
     const auto t0                = std::chrono::steady_clock::now();
-    const auto [examples, stats] = run(args);
+    const Result result = run(args);
+    const auto& examples = result.examples;
+    const auto& stats    = result.stats;
     write_bin(args.out_path, examples);
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
     std::filesystem::path json_path = args.out_path;
     json_path.replace_extension("json");
-    write_json(json_path, args, stats, examples.size(), secs);
+    write_json(json_path, args, stats, result.partitions, examples.size(), secs);
 
     std::cerr << "wrote " << examples.size() << " examples to " << args.out_path << " in " << secs << " s ("
               << static_cast<std::uint64_t>(examples.size() / secs) << " examples/s)\n";

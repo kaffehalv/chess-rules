@@ -268,6 +268,14 @@ TEST_CASE("every illegal reason is recognised", "[rules]") {
         REQUIRE(position.classify("e1", "h1") == cr::KS_CASTLING);
     }
 
+    SECTION("Chess960 castling with the rook pinned along the back rank") {
+        // The rook on b1 shields c1 from the queen on a1. Once it has castled to d1, the king stands in check on c1.
+        const Position position("4k3/8/8/8/8/8/8/qR2K3 w B - 0 1");
+        REQUIRE_FALSE(position.analysis.in_check);
+        REQUIRE_FALSE(position.is_legal("e1", "b1"));
+        REQUIRE(position.classify("e1", "b1") == cr::KS_CASTLING);
+    }
+
     SECTION("en passant that exposes the king along the rank") {
         // The library only keeps the en passant square after the double push has been played.
         chess::Board board("7k/4p3/8/2KP3r/8/8/8/8 b - - 0 1", true);

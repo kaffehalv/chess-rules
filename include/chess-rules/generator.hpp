@@ -9,10 +9,15 @@
 // fill open cells. Positions come from random play, sparse random boards and builders for rare situations
 // (castling, en passant, promotion, pins, checkmate / stalemate).
 
+#include <algorithm>
+#include <atomic>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <string>
+#include <thread>
 #include <unordered_set>
+#include <utility>
 
 #include "chess-rules/chess960.hpp"
 #include "chess-rules/rules.hpp"
@@ -27,7 +32,7 @@ struct Config {
     Weights weights;                   // relative size of every legal kind and illegal reason, 1 unless set
     KindQuota kind_quota{};            // exact examples per legal kind; all zero = kind_target scaled by the weights
     std::uint64_t seed = 1;
-    int split          = 0;  // 0 train, 1 validation, 2 test (by position hash, 80 / 10 / 10)
+    int split          = 0;  // 0 train, 1 validation, 2 test (by position_key, 80 / 10 / 10)
     Variant variant    = Variant::MIXED;
     std::vector<int> starts;  // Chess960 start indices used for play; empty = all 960
     std::uint32_t max_plies = 250;
@@ -35,6 +40,10 @@ struct Config {
     double min_play_share   = 0.25;   // minimum share of iterations spent on plain random play ...
     double min_sparse_share = 0.10;   // ... and on sparse random boards, to keep the data close to real positions
     bool verbose            = false;
+    std::vector<double> supply;  // a calibration to reuse (Shard::supply_ of another shard); empty = calibrate
+    // Exact examples per cell [kind * NUM_REASONS + reason], for a part of a larger dataset whose cells were fitted
+    // as a whole; overrides kind_quota and kind_target. Empty = fit the cells here.
+    std::vector<std::uint64_t> cell_quota;
 };
 
 constexpr int MAX_SOURCES = 16;
@@ -75,7 +84,33 @@ struct Stats {
     }
 };
 
-// Which of the three splits a position belongs to. Hash-based, so a position can never be in two splits.
+// The position of a record as the network sees it: from the side to move. When black is to move the board is mirrored
+// vertically and the colours are swapped, as the Python loader does, so a position and its colour-mirrored twin (same
+// tensors, same answers) get the same key. Covers the pieces, the castling rooks and the en passant file; not the
+// moves, kind or reason.
+inline std::uint64_t position_key(const Example& e) {
+    std::uint64_t bb[9];
+    for (int i = 0; i < 9; ++i) {
+        bb[i] = e.white_to_move ? e.bitboards[i] : __builtin_bswap64(e.bitboards[i]);  // byte j is rank j
+    }
+    if (!e.white_to_move) {
+        std::swap(bb[0], bb[1]);
+    }
+    std::uint64_t h = 0xcbf29ce484222325ull;
+    auto mix        = [&h](std::uint64_t v) {
+        h ^= v;
+        h *= 0x100000001b3ull;
+        h ^= h >> 29;
+    };
+    for (const std::uint64_t v : bb) {
+        mix(v);
+    }
+    mix(e.ep_file);
+    return h;
+}
+
+// Which of the three splits a position belongs to, from its position_key. A position can never be in two splits, and
+// neither can it and its colour-mirrored twin.
 inline int split_of(std::uint64_t hash) {
     std::uint64_t z = hash + 0x9E3779B97F4A7C15ull;
     z               = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -189,23 +224,46 @@ class Shard {
         scratch_.set960(true);
         play_.set960(true);
         cfg_.weights.validate();
+        if (!(cfg_.min_play_share >= 0) || !(cfg_.min_sparse_share >= 0) ||
+            !(cfg_.min_play_share + cfg_.min_sparse_share < 1)) {
+            throw std::invalid_argument("min_play_share and min_sparse_share must be >= 0 and sum to less than 1");
+        }
         set_targets();
-        calibrate(cfg_.calibration_iters);
-        compute_quota();
+        if (cfg_.supply.empty()) {
+            calibrate(cfg_.calibration_iters);
+        } else {
+            if (cfg_.supply.size() != static_cast<std::size_t>(NUM_SOURCES) * NUM_KINDS * NUM_REASONS) {
+                throw std::invalid_argument("supply has the wrong size");
+            }
+            supply_ = std::move(cfg_.supply);
+            cfg_.supply.clear();
+        }
+        if (cfg_.cell_quota.empty()) {
+            compute_quota();
+        } else {
+            use_cell_quota();
+        }
     }
 
     const Stats& stats() const { return stats_; }
 
-    // Generates until every cell has reached its quota (so every legal kind has its number of examples).
+    // Generates until every cell has reached its quota (so every legal kind has its number of examples). Can be called
+    // again after forget() to replace the examples that were taken back.
     void run(std::vector<Example>& out) {
-        out.reserve(out.size() + total_target_);
-        std::uint64_t last_progress = 0, total = 0, next_report = 1;
+        std::uint64_t made = 0;
+        for (const std::uint64_t n : stats_.kind) {
+            made += n;
+        }
+        out.reserve(out.size() + (total_target_ > made ? total_target_ - made : 0));
+        std::uint64_t last_progress = stats_.iterations, total = 0, next_report = 1;
+        weight_age_                 = 1 << 30;  // the open cells may have changed since the last call
         while (!all_full()) {
             const Source src = pick_source();
             ++stats_.iterations;
             ++stats_.source_iterations[src];
             if (step(src, out)) {
                 ++stats_.source_examples[src];
+                sources_.push_back(static_cast<std::uint8_t>(src));
                 last_progress = stats_.iterations;
                 ++total;
             } else if (stats_.iterations - last_progress > 3'000'000ull) {
@@ -287,6 +345,16 @@ class Shard {
     std::uint32_t play_ply_ = 0;
     bool game_active_       = false;
     std::unordered_set<std::uint64_t> seen_;  // hashes of records already emitted in this shard
+    std::vector<std::uint8_t> sources_;       // the source of every example run() emitted, in order
+
+    // Takes back an example that run() emitted from `source`, so that the next run() replaces it. Its hash stays in
+    // seen_: the replacement is never the same record.
+    void forget(const Example& e, const int source) {
+        --stats_.kind[e.legal_kind];
+        --stats_.reason[e.illegal_reason];
+        --stats_.joint[e.legal_kind][e.illegal_reason];
+        --stats_.source_examples[source];
+    }
 
     // ------------------------------------------------------------------ quotas and scheduling
     //
@@ -371,7 +439,12 @@ class Shard {
     void set_targets() {
         const bool explicit_quota =
             std::any_of(cfg_.kind_quota.begin(), cfg_.kind_quota.end(), [](const std::uint64_t n) { return n > 0; });
-        row_target_   = explicit_quota ? cfg_.kind_quota : cfg_.weights.quota(cfg_.kind_target);
+        row_target_ = explicit_quota ? cfg_.kind_quota : cfg_.weights.quota(cfg_.kind_target);
+        set_column_targets();
+    }
+
+    // The total and the share of every reason in it, from row_target_.
+    void set_column_targets() {
         total_target_ = 0;
         for (const std::uint64_t n : row_target_) {
             total_target_ += n;
@@ -385,6 +458,21 @@ class Shard {
         }
         stats_.kind_target   = row_target_;
         stats_.reason_target = col_target_;
+    }
+
+    // The cells as given in the config: the rows are their sums.
+    void use_cell_quota() {
+        if (cfg_.cell_quota.size() != static_cast<std::size_t>(NUM_KINDS) * NUM_REASONS) {
+            throw std::invalid_argument("cell_quota has the wrong size");
+        }
+        for (int k = 0; k < NUM_KINDS; ++k) {
+            row_target_[k] = 0;
+            for (int r = 0; r < NUM_REASONS; ++r) {
+                quota_[k][r] = cfg_.cell_quota[k * NUM_REASONS + r];
+                row_target_[k] += quota_[k][r];
+            }
+        }
+        set_column_targets();
     }
 
     // Iterative proportional fitting: row k sums to the examples of legal kind k, column r to the share of reason r.
@@ -546,7 +634,7 @@ class Shard {
         if (!an_.trusted) {
             return false;
         }
-        if (split_of(b.hash()) != cfg_.split) {
+        if (split_of(position_key(make_example(b, ep_file, Code(), Code(), 0, 0))) != cfg_.split) {
             ++stats_.rejected_split;
             return false;
         }
@@ -600,7 +688,7 @@ class Shard {
                 const Example e = make_example(b, ep_file, legal, *c, kind, reason);
                 const std::uint64_t h = hash_example(e);
                 if (!seen_.insert(h).second) {
-                    return false;  // this exact record was emitted earlier
+                    continue;  // this exact record was emitted earlier: try another reason
                 }
                 out.push_back(e);
                 ++stats_.kind[kind];
@@ -1571,9 +1659,10 @@ class Shard {
 
     // Chess960 castling in which an enemy rook or queen on the back rank pins the castling rook along the
     // back rank: while the rook is there it shields the squares behind it, so the king is not in check, and
-    // once it has moved the king's destination may be attacked. The castle is illegal because the pinned rook
-    // may not castle. Everything between the king, the rook and their destinations is empty. Needs a start
-    // position in which the rook does not stand on the edge.
+    // once it has moved the king's destination is attacked. The castle is illegal because the king would end
+    // in check (KS_CASTLING). The attacker stands beyond every square the castle uses, and everything between
+    // the attacker, the king, the rook and their destinations is empty. Needs a start position in which there
+    // is room for the attacker outside the rook and the king's destination.
     bool build_castle_hard() {
         const std::string fen = chess960_fen(pick_start());
         Grid g                = grid_from_placement(fen.substr(0, fen.find(' ')));
@@ -1594,11 +1683,19 @@ class Shard {
         }
         const int side = rng_.range(0, 1);
         const int rf   = rook_file[side];
-        if (rf < 0 || (side == 0 ? rf : 7 - rf) < 1) {
-            return false;  // no room outside the rook
+        if (rf < 0) {
+            return false;
         }
         const int king_dest = side == 0 ? 2 : 6, rook_dest = side == 0 ? 3 : 5;
-        const int attacker = side == 0 ? rng_.range(0, rf - 1) : rng_.range(rf + 1, 7);
+        // Beyond the rook and the king's destination: an attacker on a square the castle uses would make it
+        // illegal for another reason (a blocked path), and one between the king's destination and the rook
+        // would not attack the destination. The rook is on the outside of the king, so these are all the
+        // squares beyond every square of the castle.
+        const int inner = side == 0 ? std::min(rf, king_dest) : std::max(rf, king_dest);
+        if (side == 0 ? inner < 1 : inner > 6) {
+            return false;  // no room for the attacker
+        }
+        const int attacker = side == 0 ? rng_.range(0, inner - 1) : rng_.range(inner + 1, 7);
         const int lo       = std::min({king_file, rf, king_dest, rook_dest, attacker});
         const int hi       = std::max({king_file, rf, king_dest, rook_dest, attacker});
         const int other    = rook_file[1 - side];
@@ -1758,5 +1855,147 @@ class Shard {
     double terminal_edge_p     = 0.75;
     double terminal_defender_p = 0.45;
 };
+
+// ---------------------------------------------------------------------------------------------
+// A whole dataset, split into a fixed number of partitions that the threads take from a queue.
+//
+// The partitions depend only on the job, not on the number of threads, so the output is byte-identical with any
+// number of threads: with fewer threads the partitions simply run one after another. Every partition is a Shard with
+// its own seed and its own share of every legal kind. A record that an earlier partition (in partition order) already
+// made is taken back and the partition makes a replacement, until no record occurs twice.
+// ---------------------------------------------------------------------------------------------
+constexpr int MAX_PARTITIONS = 64;
+
+struct Dataset {
+    std::vector<Example> examples;  // partition after partition, not shuffled
+    Stats stats;
+    int partitions = 0;
+};
+
+// `job` describes the whole dataset: kind_quota (or kind_target and the weights) is the total of all partitions, and
+// job.seed the seed of the whole. Uses at most `threads` threads.
+inline Dataset generate_dataset(const Config& job, const int threads) {
+    const bool explicit_quota =
+        std::any_of(job.kind_quota.begin(), job.kind_quota.end(), [](const std::uint64_t n) { return n > 0; });
+    const KindQuota quota       = explicit_quota ? job.kind_quota : job.weights.quota(job.kind_target);
+    std::uint64_t total = 0;
+    for (const std::uint64_t n : quota) {
+        total += n;
+    }
+    if (total == 0) {
+        throw std::invalid_argument("the weights leave no examples");
+    }
+    const int parts = static_cast<int>(std::min<std::uint64_t>(MAX_PARTITIONS, total));  // every partition gets work
+
+    // One calibration and one fit of the cells for the whole dataset. Fitting every partition on its own would round
+    // every small partition the same way and could leave whole reasons out of a small dataset.
+    std::vector<double> supply;
+    std::vector<std::uint64_t> cells(static_cast<std::size_t>(NUM_KINDS) * NUM_REASONS);
+    {
+        Config probe     = job;
+        probe.kind_quota = quota;
+        probe.verbose    = false;
+        probe.seed       = job.seed ^ 0x5DEECE66Dull;
+        const Shard whole(probe);
+        supply = whole.supply_;
+        for (int k = 0; k < NUM_KINDS; ++k) {
+            std::uint64_t row = 0;
+            for (int r = 0; r < NUM_REASONS; ++r) {
+                cells[k * NUM_REASONS + r] = whole.quota_[k][r];
+                row += whole.quota_[k][r];
+            }
+            if (row != quota[k]) {
+                throw std::runtime_error(std::string("no source can supply legal kind ") + kind_name(k));
+            }
+        }
+    }
+
+    // Every cell is shared out evenly; what does not divide goes round robin over the partitions, continuing from
+    // cell to cell, so that the partitions differ by at most one example in all.
+    const auto n = static_cast<std::uint64_t>(parts);
+    std::vector<std::vector<std::uint64_t>> part_cells(parts, std::vector<std::uint64_t>(cells.size()));
+    std::uint64_t turn = 0;
+    for (std::size_t c = 0; c < cells.size(); ++c) {
+        for (int p = 0; p < parts; ++p) {
+            part_cells[p][c] = cells[c] / n;
+        }
+        for (std::uint64_t extra = 0; extra < cells[c] % n; ++extra, ++turn) {
+            ++part_cells[turn % n][c];
+        }
+    }
+
+    auto partition_config = [&](const int p) {
+        Config cfg     = job;
+        cfg.cell_quota = part_cells[p];
+        cfg.seed       = job.seed * 0x9E3779B97F4A7C15ull + static_cast<std::uint64_t>(p) * 0xD1B54A32D192ED03ull + 1;
+        cfg.verbose    = job.verbose && p == 0;
+        cfg.supply     = supply;
+        return cfg;
+    };
+
+    std::vector<std::unique_ptr<Shard>> shards(parts);
+    std::vector<std::vector<Example>> out(parts);
+
+    auto run_partitions = [&](const std::vector<int>& todo) {
+        std::atomic<std::size_t> next{0};
+        auto work = [&] {
+            for (std::size_t i; (i = next++) < todo.size();) {
+                const int p = todo[i];
+                if (!shards[p]) {
+                    shards[p] = std::make_unique<Shard>(partition_config(p));
+                }
+                shards[p]->run(out[p]);
+            }
+        };
+        const int n = std::max(1, std::min(threads, static_cast<int>(todo.size())));
+        std::vector<std::thread> pool;
+        for (int t = 1; t < n; ++t) {
+            pool.emplace_back(work);
+        }
+        work();
+        for (auto& th : pool) {
+            th.join();
+        }
+    };
+
+    std::vector<int> todo(parts);
+    std::iota(todo.begin(), todo.end(), 0);
+    std::unordered_set<std::uint64_t> kept;   // hashes of the records kept so far, from all partitions
+    std::vector<std::size_t> checked(parts, 0);  // records of out[p] already compared with `kept`
+    while (!todo.empty()) {
+        run_partitions(todo);
+        todo.clear();
+        for (int p = 0; p < parts; ++p) {  // in partition order, whatever order the threads finished in
+            std::vector<Example>& examples = out[p];
+            std::vector<std::uint8_t>& sources = shards[p]->sources_;
+            std::size_t write = checked[p];
+            for (std::size_t read = checked[p]; read < examples.size(); ++read) {
+                if (kept.insert(Shard::hash_example(examples[read])).second) {
+                    examples[write] = examples[read];
+                    sources[write]  = sources[read];
+                    ++write;
+                } else {
+                    shards[p]->forget(examples[read], sources[read]);
+                }
+            }
+            if (write < examples.size()) {
+                examples.resize(write);
+                sources.resize(write);
+                todo.push_back(p);
+            }
+            checked[p] = write;
+        }
+    }
+
+    Dataset d;
+    d.partitions = parts;
+    d.examples.reserve(total);
+    for (int p = 0; p < parts; ++p) {
+        d.examples.insert(d.examples.end(), out[p].begin(), out[p].end());
+        std::vector<Example>().swap(out[p]);
+        d.stats.merge(shards[p]->stats());
+    }
+    return d;
+}
 
 }  // namespace cr

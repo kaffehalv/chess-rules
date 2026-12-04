@@ -230,6 +230,12 @@ class EpochSampler(Sampler):
 
     `rank` and `world_size` split every epoch between processes of a
     distributed run: rank r gets batches r, r + world_size, ... of the order.
+    Every rank gets the same number of batches, otherwise the ranks with more
+    batches would wait forever for the others in a collective (DDP all-reduce).
+    With the dataset's `drop_last=True` the batches that do not divide evenly
+    are left out (the rotation makes them different every epoch); with
+    `drop_last=False` the order wraps around, so a few batches are visited twice
+    in that epoch, as with torch's DistributedSampler.
     """
 
     def __init__(self, dataset, *, start_epoch=0, rank=0, world_size=1):
@@ -241,6 +247,12 @@ class EpochSampler(Sampler):
         self.epoch = start_epoch
         self.rank = rank
         self.world_size = world_size
+        if len(self) == 0:
+            message = (
+                f"{len(dataset)} batches cannot be shared between "
+                f"{world_size} processes"
+            )
+            raise ValueError(message)
 
     def set_epoch(self, epoch):
         """Make the next iteration run epoch `epoch` (for resuming a run)."""
@@ -249,11 +261,18 @@ class EpochSampler(Sampler):
     def __iter__(self):
         epoch = self.epoch
         self.epoch += 1
-        for k in range(self.rank, len(self.dataset), self.world_size):
-            yield (epoch, k)
+        batches = len(self.dataset)
+        for i in range(len(self)):
+            yield (epoch, (self.rank + i * self.world_size) % batches)
 
     def __len__(self):
-        return len(range(self.rank, len(self.dataset), self.world_size))
+        """Return the batches per epoch of this rank, the same for every rank."""
+        batches = len(self.dataset)
+        if self.world_size == 1:
+            return batches
+        if self.dataset.drop_last:
+            return batches // self.world_size
+        return -(-batches // self.world_size)
 
 
 def make_loader(
