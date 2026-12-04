@@ -175,7 +175,7 @@ enum Reason : std::uint8_t {
     KS_KING_STEP,         // the king walks into (or stays in) check
     KS_PINNED,            // a pinned piece leaves the pin line (not in check)
     KS_UNRESOLVED_CHECK,  // in check, and a non-king move that does not resolve it
-    KS_CASTLING,          // castling out of / through / into check
+    KS_CASTLING,          // castling out of / through / into check (also: a pinned Chess960 rook stops shielding the king)
     KS_EP,                // en passant that exposes the king
     NUM_REASONS
 };
@@ -311,9 +311,11 @@ inline void generate_pseudolegal(const chess::Board& board, MoveBuf& moves) {
     const Square king_sq = board.kingSq(us);
     add_targets(king_sq, attacks::king(king_sq) & ~own);
 
+    // Chess960: a castle whose rook is pinned along the back rank is pseudo-legal here. chess-library leaves it out of
+    // the legal moves because, once the rook has moved, the king stands in check on its destination: a king safety
+    // violation (KS_CASTLING), not a castling rule one.
     const auto rights = board.castlingRights();
     if (rights.has(us) && Square::back_rank(king_sq, us)) {
-        const auto pinned = board.pinned();
         for (const auto side : {Board::CastlingRights::Side::KING_SIDE, Board::CastlingRights::Side::QUEEN_SIDE}) {
             if (!rights.has(us, side)) {
                 continue;
@@ -323,10 +325,6 @@ inline void generate_pseudolegal(const chess::Board& board, MoveBuf& moves) {
                 continue;
             }
             const Square rook_sq = Square(rights.getRookFile(us, side), king_sq.rank());
-            // Chess960: the castling rook must not be pinned along the back rank
-            if (board.chess960() && (pinned & Bitboard::fromSquare(rook_sq))) {
-                continue;
-            }
             moves.add(Move::make<Move::CASTLING>(king_sq, rook_sq));
         }
     }

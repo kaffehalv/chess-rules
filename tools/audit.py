@@ -153,9 +153,8 @@ def castling_geometry_ok(board, king_sq, rook_sq):
         return False
     if chess.square_rank(king_sq) != back or chess.square_rank(rook_sq) != back:
         return False
-    # Chess960: a rook pinned along the back rank may not castle
-    if board.chess960 and board.is_pinned(board.turn, rook_sq):
-        return False
+    # A Chess960 rook pinned along the back rank passes: that castle leaves the
+    # king in check on its destination, a king safety violation (ks_castling).
     a_side = rook_sq < king_sq
     king_to = chess.square(2 if a_side else 6, back)
     rook_to = chess.square(3 if a_side else 5, back)
@@ -299,8 +298,18 @@ def kind_of(board, f, t, promo):
 
 
 def position_key(rec):
-    """Identity of a position (board, side to move, en passant file)."""
-    return (tuple(int(x) for x in rec["bb"]), int(rec["wtm"]), int(rec["ep"]))
+    """Identity of a position as the network sees it: from the side to move.
+
+    When black is to move the board is mirrored vertically and the colours are
+    swapped, like the loader does, so a position and its colour-mirrored twin
+    (same tensors) have the same key. Covers the board, the castling rooks and
+    the en passant file.
+    """
+    bb = [int(x) for x in rec["bb"]]
+    if not rec["wtm"]:
+        bb = [int.from_bytes(x.to_bytes(8, "little"), "big") for x in bb]
+        bb[0], bb[1] = bb[1], bb[0]
+    return (tuple(bb), int(rec["ep"]))
 
 
 def check_legal_move(rec, board, legal_set):
@@ -446,7 +455,7 @@ def audit_sample(data, sample, seed):
 
 
 def check_leakage(data, other_files):
-    """Report positions that also occur in other split files."""
+    """Report positions that also occur in other split files, also mirrored."""
     mine = {position_key(r) for r in data}
     for other in other_files:
         other_data = load_records(other)
@@ -464,7 +473,7 @@ def main():
         "--leak",
         nargs="*",
         default=[],
-        help="other split files to check for shared positions",
+        help="other split files to check for shared positions (colour-mirrored ones count)",
     )
     args = parser.parse_args()
 

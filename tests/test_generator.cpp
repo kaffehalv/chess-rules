@@ -4,6 +4,7 @@
 #include <cstring>
 #include <set>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "chess-rules/generator.hpp"
@@ -27,6 +28,17 @@ BoardKey board_key(const cr::Example& example) {
         bitboards[i] = example.bitboards[i];
     }
     return {bitboards, example.white_to_move, example.ep_file};
+}
+
+// The same position with the colours swapped and the board mirrored vertically: the network sees the same tensors.
+cr::Example mirrored(const cr::Example& example) {
+    cr::Example m = example;
+    for (int i = 0; i < 9; ++i) {
+        m.bitboards[i] = __builtin_bswap64(example.bitboards[i]);
+    }
+    std::swap(m.bitboards[0], m.bitboards[1]);
+    m.white_to_move = example.white_to_move ? 0 : 1;
+    return m;
 }
 
 std::vector<cr::Example> generate(const cr::Config& config) {
@@ -122,7 +134,7 @@ TEST_CASE("the same seed gives byte-identical output", "[generator]") {
     REQUIRE(std::memcmp(first.data(), other.data(), first.size() * sizeof(cr::Example)) != 0);
 }
 
-TEST_CASE("the splits never share a position", "[generator]") {
+TEST_CASE("the splits never share a position, not even mirrored", "[generator]") {
     const std::vector<cr::Example> train = generate(small_config(150, 5, 0));
     const std::vector<cr::Example> eval  = generate(small_config(150, 6, 1));
     const std::vector<cr::Example> test  = generate(small_config(150, 7, 2));
@@ -130,6 +142,7 @@ TEST_CASE("the splits never share a position", "[generator]") {
     std::set<BoardKey> train_boards;
     for (const cr::Example& example : train) {
         train_boards.insert(board_key(example));
+        train_boards.insert(board_key(mirrored(example)));
     }
 
     int shared = 0;
@@ -139,6 +152,34 @@ TEST_CASE("the splits never share a position", "[generator]") {
         }
     }
     REQUIRE(shared == 0);
+}
+
+TEST_CASE("a position and its colour-mirrored twin share their key", "[generator]") {
+    cr::Shard shard(small_config(50, 3));
+    int checked = 0;
+    for (int i = 0; i < 2000; ++i) {
+        if (!shard.build(cr::Shard::SPARSE)) {
+            continue;
+        }
+        const cr::Example example = cr::Shard::make_example(shard.scratch_, -1, cr::Code(), cr::Code(), 0, 0);
+        REQUIRE(cr::position_key(example) == cr::position_key(mirrored(example)));
+        ++checked;
+    }
+    REQUIRE(checked > 100);
+
+    // the key covers the side to move, the castling rooks and the en passant file (an asymmetric position: in a
+    // symmetric one, changing only the side to move gives the mirrored twin, which rightly has the same key)
+    const chess::Board board("r3k2r/pppp1ppp/8/4p3/4P3/2N5/PPPP1PPP/R3K2R w KQkq - 0 1", true);
+    const cr::Example base = cr::Shard::make_example(board, -1, cr::Code(), cr::Code(), 0, 0);
+    cr::Example other_side = base;
+    other_side.white_to_move = 0;
+    cr::Example no_castling = base;
+    no_castling.bitboards[8] = 0;
+    cr::Example en_passant = base;
+    en_passant.ep_file = 4;
+    for (const cr::Example& other : {other_side, no_castling, en_passant}) {
+        REQUIRE(cr::position_key(base) != cr::position_key(other));
+    }
 }
 
 TEST_CASE("the split of a position depends only on its hash", "[generator]") {
@@ -161,7 +202,8 @@ TEST_CASE("a position without any pseudo-legal move still yields a resign exampl
     const std::string fen = "7k/8/8/8/1r6/rPq5/BRP5/KB6 w - - 0 1";
     chess::Board board(fen, true);
 
-    cr::Config config = small_config(50, 1, cr::split_of(board.hash()));
+    cr::Config config =
+        small_config(50, 1, cr::split_of(cr::position_key(cr::Shard::make_example(board, -1, cr::Code(), cr::Code(), 0, 0))));
     cr::Shard shard(config);
     shard.an_.analyze_legal(board);
     std::vector<cr::Example> examples;
@@ -292,5 +334,71 @@ TEST_CASE("every record is consistent and the output is reproducible, hard posit
         REQUIRE(__builtin_popcountll(example.bitboards[7] & example.bitboards[1]) == 1);
         REQUIRE((example.bitboards[8] & ~example.bitboards[5]) == 0);  // castling rooks are rooks
         REQUIRE(example.legal_move != example.illegal_move);
+    }
+}
+
+TEST_CASE("a dataset is the same with any number of threads and has no duplicate records", "[generator]") {
+    cr::Config job = small_config(0, 11);
+    job.kind_quota.fill(90);
+    job.kind_quota[cr::KNIGHT] = 17;
+
+    const cr::Dataset one  = cr::generate_dataset(job, 1);
+    const cr::Dataset four = cr::generate_dataset(job, 4);
+
+    REQUIRE(one.partitions == cr::MAX_PARTITIONS);
+    REQUIRE(one.examples.size() == 12 * 90 + 17);
+    REQUIRE(one.examples.size() == four.examples.size());
+    REQUIRE(std::memcmp(one.examples.data(), four.examples.data(), one.examples.size() * sizeof(cr::Example)) == 0);
+
+    std::set<std::vector<unsigned char>> records;
+    std::array<std::uint64_t, cr::NUM_KINDS> kinds{};
+    std::uint64_t by_source = 0;
+    for (const cr::Example& example : one.examples) {
+        const auto* bytes = reinterpret_cast<const unsigned char*>(&example);
+        records.emplace(bytes, bytes + sizeof(example));
+        ++kinds[example.legal_kind];
+    }
+    for (const std::uint64_t n : one.stats.source_examples) {
+        by_source += n;
+    }
+    REQUIRE(records.size() == one.examples.size());
+    for (int k = 0; k < cr::NUM_KINDS; ++k) {
+        REQUIRE(kinds[k] == job.kind_quota[k]);
+        REQUIRE(one.stats.kind[k] == job.kind_quota[k]);
+    }
+    REQUIRE(by_source == one.examples.size());
+}
+
+TEST_CASE("a small dataset uses fewer partitions, and every partition gets work", "[generator]") {
+    cr::Config job = small_config(0, 12);
+    job.kind_quota.fill(2);
+    job.kind_quota[cr::PAWN_SINGLE] = 3;
+
+    const cr::Dataset d = cr::generate_dataset(job, 3);
+    REQUIRE(d.partitions == 12 * 2 + 3);
+    REQUIRE(d.examples.size() == 12 * 2 + 3);
+}
+
+TEST_CASE("partitions of a small dataset keep the reasons balanced", "[generator]") {
+    // 60 examples per kind over 64 partitions: about one example per kind in every partition. The cells are fitted
+    // for the whole dataset, so the reasons stay balanced even though no partition can be balanced on its own.
+    cr::Config job = small_config(60, 13);
+    const cr::Dataset d = cr::generate_dataset(job, 4);
+
+    REQUIRE(d.partitions == cr::MAX_PARTITIONS);
+    std::array<std::uint64_t, cr::NUM_REASONS> reasons{};
+    std::array<std::uint64_t, cr::NUM_KINDS> kinds{};
+    for (const cr::Example& example : d.examples) {
+        ++reasons[example.illegal_reason];
+        ++kinds[example.legal_kind];
+    }
+    for (int k = 0; k < cr::NUM_KINDS; ++k) {
+        REQUIRE(kinds[k] == 60);
+    }
+    const double share = 60.0 * cr::NUM_KINDS / cr::NUM_REASONS;  // 52
+    for (int r = 0; r < cr::NUM_REASONS; ++r) {
+        INFO("reason " << cr::reason_name(r));
+        REQUIRE(static_cast<double>(reasons[r]) > 0.5 * share);
+        REQUIRE(static_cast<double>(reasons[r]) < 1.5 * share);
     }
 }
