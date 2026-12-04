@@ -133,20 +133,31 @@ def test_unshuffled_batches_are_consecutive_records(tmp_path):
     assert record_ids(raw).tolist() == list(range(128, 192))
 
 
-def test_shuffled_epoch_uses_every_record_at_most_once(tmp_path):
+def test_shuffled_epoch_with_partial_batches_covers_every_record_once(tmp_path):
+    n, batch = 1000, 64
+    dataset = cr.ChessRulesDataset(
+        write_records(tmp_path / "d.bin", n), batch, seed=3, drop_last=False
+    )
+
+    assert len(dataset) == -(-n // batch)
+    for epoch in range(5):
+        ids = epoch_ids(dataset, epoch)
+        assert len(ids) == n
+        assert len(set(ids.tolist())) == n  # every record exactly once
+        assert ids.min() >= 0
+        assert ids.max() < n
+
+
+def test_shuffled_epoch_drops_a_rotating_tail(tmp_path):
     n, batch = 1000, 64
     dataset = cr.ChessRulesDataset(write_records(tmp_path / "d.bin", n), batch, seed=3)
 
-    assert len(dataset) == (n - batch + 1) // batch
-    for epoch in range(5):
-        ids = epoch_ids(dataset, epoch)
-        assert len(ids) == len(dataset) * batch
-        assert len(set(ids.tolist())) == len(ids)
-        assert (
-            len(ids) > n - 2 * batch
-        )  # the offset and the remainder leave out less than two batches
-        assert ids.min() >= 0
-        assert ids.max() < n
+    assert len(dataset) == n // batch
+    covered = set()
+    for epoch in range(20):
+        covered |= set(epoch_ids(dataset, epoch).tolist())
+    # the skipped tail rotates every epoch, so every record is covered sometimes
+    assert covered == set(range(n))
 
 
 def test_epochs_are_reproducible_and_different(tmp_path):
@@ -188,11 +199,13 @@ def test_a_partial_last_batch_is_kept_when_asked(tmp_path):
     assert ids.tolist() == list(range(1000))  # every record exactly once, in order
 
 
-def test_a_partial_batch_cannot_be_shuffled(tmp_path):
+def test_a_partial_last_batch_can_be_shuffled(tmp_path):
     path = write_records(tmp_path / "d.bin", 200)
 
-    with pytest.raises(ValueError, match="shuffle=False"):
-        cr.ChessRulesDataset(path, 64, shuffle=True, drop_last=False)
+    dataset = cr.ChessRulesDataset(path, 64, shuffle=True, drop_last=False)
+    ids = epoch_ids(dataset, 0)
+    assert len(ids) == 200
+    assert len(set(ids.tolist())) == 200
 
 
 def test_the_loader_can_keep_the_partial_last_batch(tmp_path):

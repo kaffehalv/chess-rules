@@ -45,6 +45,8 @@ TEST_CASE("every builder produces valid positions", "[builders]") {
         REQUIRE((board.pieces(chess::PieceType::PAWN).getBits() & BACK_RANKS) == 0);
 
         REQUIRE_FALSE(board.isAttacked(board.kingSq(~stm), stm));  // the side not to move is not in check
+        REQUIRE(board.us(chess::Color::WHITE).count() <= 16);      // no side may have more than 16 pieces
+        REQUIRE(board.us(chess::Color::BLACK).count() <= 16);
     }
 
     REQUIRE(built > MIN_BUILT);
@@ -255,27 +257,33 @@ TEST_CASE("the hard en passant builder makes checks and pins around an en passan
     REQUIRE(capturable > built / 5);  // and the capture is sometimes legal anyway
 }
 
-TEST_CASE("the hard castling builder makes castles that only a back rank attacker prevents", "[builders]") {
+TEST_CASE("the hard castling builder pins the castling rook along the back rank", "[builders]") {
     cr::Shard shard(small_config(14));
-    int built = 0, attacked = 0;
+    int built = 0, offered = 0;
 
     for (int i = 0; i < ATTEMPTS; ++i) {
         if (!shard.build(cr::Shard::CASTLE_HARD)) {
             continue;
         }
         ++built;
+        REQUIRE(!shard.scratch_.inCheck());
         const cr::Example example =
             cr::Shard::make_example(shard.scratch_, -1, cr::Code::resign(), cr::Code(0, 1), 0, 0);
         REQUIRE((example.bitboards[8] & ~example.bitboards[5]) == 0);  // every castling right has its rook
         REQUIRE(example.bitboards[8] != 0);
 
-        shard.an_.analyze_legal(shard.scratch_);
-        shard.an_.analyze_pseudo(shard.scratch_);
-        attacked += !shard.an_.ks[cr::KS_CASTLING - cr::KS_FIRST].empty();
+        // one king a side, 16 pieces a side at most
+        REQUIRE(shard.scratch_.pieces(chess::PieceType::KING, chess::Color::WHITE).count() == 1);
+        REQUIRE(shard.scratch_.pieces(chess::PieceType::KING, chess::Color::BLACK).count() == 1);
+        REQUIRE(shard.scratch_.us(chess::Color::WHITE).count() <= 16);
+        REQUIRE(shard.scratch_.us(chess::Color::BLACK).count() <= 16);
+
+        // the pinned rook's castle is not a legal move, and the position offers it back as illegal
+        offered += shard.propose(cr::CASTLING_RULE, shard.scratch_).has_value();
     }
 
     REQUIRE(built > MIN_BUILT / 2);
-    REQUIRE(attacked > built / 3);
+    REQUIRE(offered > built / 3);
 }
 
 TEST_CASE("builders that play a move never leave the mover's king attacked", "[builders]") {

@@ -65,8 +65,9 @@ build/chess-rules --dir data --split eval --samples-per-kind 100000 --weights to
 Besides random play and random boards, the generator builds positions that random play rarely reaches and in which a
 model that only knows the common cases goes wrong. They are always part of the data, and the scheduler uses them for
 the buckets they can fill: double checks (capturing or blocking one checker does not help), two pieces pinned along
-different lines, en passant where the double push gives check or the capturing pawn is pinned, and Chess960 castling
-where a rook or queen on the back rank attacks the king's destination once the castling rook has moved.
+different lines, en passant where the double push gives check or the capturing pawn is pinned, and Chess960 castling in
+which a rook or queen on the back rank pins the castling rook -- the castle is illegal because the pinned rook
+may not castle.
 
 The `.json` next to the data records the weights, the counts that were asked for (`kinds_asked`, `reasons_asked`) next
 to the counts that were made (`kinds`, `reasons`), and the examples per source.
@@ -92,6 +93,9 @@ it, or put `py/` on the `PYTHONPATH`:
 pip install -e path/to/chess_rules          # installs the module chess_rules (needs numpy and torch)
 ```
 
+This installs the `chess_rules` module from `py/`; it works from an editable install or with `py/` on the
+`PYTHONPATH`.
+
 To run its tests:
 
 ```shell
@@ -116,9 +120,12 @@ for epoch in range(epochs):                                            # one ite
         # targets: 1 for the first B rows (legal), 0 for the last B rows (illegal)
 ```
 
-- **Shuffling:** chess-rules writes shuffled files. Each epoch the batch boundaries move by a random offset and the batches
-  are visited in a random order, so there is no random access to the file. The order is a pure function of
-  `(seed, epoch)`: runs are reproducible, persistent workers follow the epochs, and `start_epoch=` resumes a run.
+- **Shuffling:** chess-rules writes shuffled files. Each epoch the file is rotated by a random offset and the batches
+  are visited in a random order, so the batches change every epoch without any random access to the file. The
+  rotation and the order are a pure function of `(seed, epoch)`: runs are reproducible, persistent workers follow
+  the epochs, and `start_epoch=` resumes a run. With `drop_last=True` (the default) the last partial batch is
+  dropped: the skipped tail is different every epoch, so no record is skipped permanently. With `drop_last=False`
+  every record is seen exactly once per epoch, with a smaller last batch.
 - **Distributed:** `rank=` and `world_size=` give every process its own share of every epoch.
 - **Evaluation:** `shuffle=False, drop_last=False` visits every record once, in file order, with a smaller last batch.
   By default the last partial batch is dropped.
