@@ -89,6 +89,31 @@ pip install -r tools/requirements.txt
 python3 tools/audit.py data/train.bin --sample 100000 --leak data/eval.bin data/test.bin
 ```
 
+## Viewer
+
+The viewer prints the board of one record at a time, with the legal move and its
+kind, the illegal move and its reason, and the record index. It loops between
+records: sequential order or random (`--random`), starting from `--start`.
+
+```shell
+python3 tools/view.py data/train.bin            # interactive: single keys, no Enter needed
+python3 tools/view.py data/train.bin --random --seed 7 --count 10
+python3 tools/view.py data/train.bin --start 1000 --count 20
+python3 tools/view.py data/train.bin --start 42 --count 1 --json
+```
+
+In a terminal the viewer reads keys immediately (no Enter): `n`/Enter next,
+`p` previous, `r` random, `j` jump to a record (then type the index and Enter),
+`h` help, `q` quit. A square is marked `↑`/`↓` for the legal (blue) or illegal
+(red) move. Gold `↕` marks a square a piece is lifted from and another one lands
+on; gold `⋁` marks a square both moves lift from (shared from); gold `⋀` marks a
+square both moves land on (shared to). An illegal move with the same from and to
+square uses `↕` in red (`same_square`). When stdin is not a
+terminal, `--count` is required and the records are printed back to back (or one
+JSON line per record with `--json`). `--moves` lists every legal move of the
+position, `--orient stm` puts the side to move at the bottom, and `--no-color`
+disables colors.
+
 ## Python loader
 
 `py/chess_rules.py` reads the dataset files and turns them into PyTorch tensors: worker processes only copy batches
