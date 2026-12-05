@@ -5,6 +5,7 @@
 // Writes <out> (80-byte records, see cr::Example) and <out>.json (layout, counts per bucket).
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -12,8 +13,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <charconv>
-#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -79,10 +78,10 @@ Args parse_args(int argc, char** argv) {
         // silently truncated to "1" for an integer option.
         auto parse_u64 = [&](const char* what) -> std::uint64_t {
             const std::string value = next();
-            std::uint64_t v = 0;
-            const char* first = value.c_str();
-            const char* last  = first + value.size();
-            const auto res    = std::from_chars(first, last, v);
+            std::uint64_t v         = 0;
+            const char* first       = value.c_str();
+            const char* last        = first + value.size();
+            const auto res          = std::from_chars(first, last, v);
             if (res.ec != std::errc() || res.ptr != last) {
                 exit_with_message((std::string("invalid number for ") + what + ": " + value).c_str());
             }
@@ -90,10 +89,10 @@ Args parse_args(int argc, char** argv) {
         };
         auto parse_i32 = [&](const char* what) -> int {
             const std::string value = next();
-            int v = 0;
-            const char* first = value.c_str();
-            const char* last  = first + value.size();
-            const auto res    = std::from_chars(first, last, v);
+            int v                   = 0;
+            const char* first       = value.c_str();
+            const char* last        = first + value.size();
+            const auto res          = std::from_chars(first, last, v);
             if (res.ec != std::errc() || res.ptr != last) {
                 exit_with_message((std::string("invalid number for ") + what + ": " + value).c_str());
             }
@@ -218,7 +217,7 @@ Result run(const Args& args) {
     job.verbose        = args.verbose;
 
     // the partitions do not depend on --threads, so neither does the output
-    cr::Dataset d = cr::generate_dataset(job, args.threads);
+    cr::Dataset d                 = cr::generate_dataset(job, args.threads);
     std::vector<cr::Example>& all = d.examples;
 
     if (args.shuffle) {
@@ -259,8 +258,8 @@ void write_json(const std::filesystem::path& path, const Args& args, const cr::S
       << (args.variant == cr::Variant::STANDARD   ? "standard"
           : args.variant == cr::Variant::CHESS960 ? "960"
                                                   : "mixed")
-      << "\",\n  \"threads\": " << args.threads << ",\n  \"partitions\": " << partitions
-      << ",\n  \"seconds\": " << secs << ",\n";
+      << "\",\n  \"threads\": " << args.threads << ",\n  \"partitions\": " << partitions << ",\n  \"seconds\": " << secs
+      << ",\n";
     j << "  \"layout\": {\n"
          "    \"bitboards\": \"uint64[9]: white, black, pawns, knights, bishops, rooks, queens, kings, castling rooks; "
          "bit i = square i, a1 = 0, h1 = 7, a8 = 56\",\n"
@@ -340,8 +339,8 @@ int main(int argc, char** argv) {
         exit_with_message(e.what());
     }
 
-    const auto t0                = std::chrono::steady_clock::now();
-    const Result result = run(args);
+    const auto t0        = std::chrono::steady_clock::now();
+    const Result result  = run(args);
     const auto& examples = result.examples;
     const auto& stats    = result.stats;
     write_bin(args.out_path, examples);

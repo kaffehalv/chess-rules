@@ -256,7 +256,7 @@ class Shard {
         }
         out.reserve(out.size() + (total_target_ > made ? total_target_ - made : 0));
         std::uint64_t last_progress = stats_.iterations, total = 0, next_report = 1;
-        weight_age_                 = 1 << 30;  // the open cells may have changed since the last call
+        weight_age_ = 1 << 30;  // the open cells may have changed since the last call
         while (!all_full()) {
             const Source src = pick_source();
             ++stats_.iterations;
@@ -685,7 +685,7 @@ class Shard {
                     const auto& moves = an_.by_kind[kind];
                     legal             = Code::of(moves[rng_.below(static_cast<std::uint32_t>(moves.size()))]);
                 }
-                const Example e = make_example(b, ep_file, legal, *c, kind, reason);
+                const Example e       = make_example(b, ep_file, legal, *c, kind, reason);
                 const std::uint64_t h = hash_example(e);
                 if (!seen_.insert(h).second) {
                     continue;  // this exact record was emitted earlier: try another reason
@@ -702,7 +702,7 @@ class Shard {
     }
 
     static std::uint64_t hash_example(const Example& e) {
-        const auto* p = reinterpret_cast<const unsigned char*>(&e);
+        const auto* p   = reinterpret_cast<const unsigned char*>(&e);
         std::uint64_t h = 0xcbf29ce484222325ull;
         for (std::size_t i = 0; i < sizeof(e); ++i) {
             h ^= p[i];
@@ -1143,8 +1143,8 @@ class Shard {
         }
 
         // a few extras and attackers, but never with more than 16 pieces a side
-        int white_left = 16 - count_color(g, true);
-        int black_left = 16 - count_color(g, false);
+        int white_left   = 16 - count_color(g, true);
+        int black_left   = 16 - count_color(g, false);
         const int extras = rng_.range(0, 4);
         for (int i = 0; i < extras; ++i) {
             const bool extra_white = rng_.chance(0.5);
@@ -1177,7 +1177,7 @@ class Shard {
                     const int sq = rng_.range(1, 6) * 8 + static_cast<int>(rng_.below(8));
                     if (g.empty(sq)) {
                         g.put(sq, white_attacker ? ch : static_cast<char>(ch - 'A' + 'a'));
-                        placed     = true;
+                        placed = true;
                         break;
                     }
                 }
@@ -1732,9 +1732,9 @@ class Shard {
         }
 
         // a few extras, but never with more than 16 pieces a side
-        int stm_left  = 16 - count_color(g, white);
-        int opp_left  = 16 - count_color(g, !white);
-        const int n   = rng_.range(0, 3);
+        int stm_left = 16 - count_color(g, white);
+        int opp_left = 16 - count_color(g, !white);
+        const int n  = rng_.range(0, 3);
         for (int i = 0; i < n; ++i) {
             const bool extra_white = rng_.chance(0.5);
             if (extra_white == white) {
@@ -1877,8 +1877,8 @@ struct Dataset {
 inline Dataset generate_dataset(const Config& job, const int threads) {
     const bool explicit_quota =
         std::any_of(job.kind_quota.begin(), job.kind_quota.end(), [](const std::uint64_t n) { return n > 0; });
-    const KindQuota quota       = explicit_quota ? job.kind_quota : job.weights.quota(job.kind_target);
-    std::uint64_t total = 0;
+    const KindQuota quota = explicit_quota ? job.kind_quota : job.weights.quota(job.kind_target);
+    std::uint64_t total   = 0;
     for (const std::uint64_t n : quota) {
         total += n;
     }
@@ -1960,15 +1960,15 @@ inline Dataset generate_dataset(const Config& job, const int threads) {
 
     std::vector<int> todo(parts);
     std::iota(todo.begin(), todo.end(), 0);
-    std::unordered_set<std::uint64_t> kept;   // hashes of the records kept so far, from all partitions
+    std::unordered_set<std::uint64_t> kept;      // hashes of the records kept so far, from all partitions
     std::vector<std::size_t> checked(parts, 0);  // records of out[p] already compared with `kept`
     while (!todo.empty()) {
         run_partitions(todo);
         todo.clear();
         for (int p = 0; p < parts; ++p) {  // in partition order, whatever order the threads finished in
-            std::vector<Example>& examples = out[p];
+            std::vector<Example>& examples     = out[p];
             std::vector<std::uint8_t>& sources = shards[p]->sources_;
-            std::size_t write = checked[p];
+            std::size_t write                  = checked[p];
             for (std::size_t read = checked[p]; read < examples.size(); ++read) {
                 if (kept.insert(Shard::hash_example(examples[read])).second) {
                     examples[write] = examples[read];
