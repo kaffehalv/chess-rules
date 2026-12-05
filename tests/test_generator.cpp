@@ -170,13 +170,13 @@ TEST_CASE("a position and its colour-mirrored twin share their key", "[generator
     // the key covers the side to move, the castling rooks and the en passant file (an asymmetric position: in a
     // symmetric one, changing only the side to move gives the mirrored twin, which rightly has the same key)
     const chess::Board board("r3k2r/pppp1ppp/8/4p3/4P3/2N5/PPPP1PPP/R3K2R w KQkq - 0 1", true);
-    const cr::Example base = cr::Shard::make_example(board, -1, cr::Code(), cr::Code(), 0, 0);
-    cr::Example other_side = base;
+    const cr::Example base   = cr::Shard::make_example(board, -1, cr::Code(), cr::Code(), 0, 0);
+    cr::Example other_side   = base;
     other_side.white_to_move = 0;
-    cr::Example no_castling = base;
+    cr::Example no_castling  = base;
     no_castling.bitboards[8] = 0;
-    cr::Example en_passant = base;
-    en_passant.ep_file = 4;
+    cr::Example en_passant   = base;
+    en_passant.ep_file       = 4;
     for (const cr::Example& other : {other_side, no_castling, en_passant}) {
         REQUIRE(cr::position_key(base) != cr::position_key(other));
     }
@@ -202,8 +202,8 @@ TEST_CASE("a position without any pseudo-legal move still yields a resign exampl
     const std::string fen = "7k/8/8/8/1r6/rPq5/BRP5/KB6 w - - 0 1";
     chess::Board board(fen, true);
 
-    cr::Config config =
-        small_config(50, 1, cr::split_of(cr::position_key(cr::Shard::make_example(board, -1, cr::Code(), cr::Code(), 0, 0))));
+    cr::Config config = small_config(
+        50, 1, cr::split_of(cr::position_key(cr::Shard::make_example(board, -1, cr::Code(), cr::Code(), 0, 0))));
     cr::Shard shard(config);
     shard.an_.analyze_legal(board);
     std::vector<cr::Example> examples;
@@ -382,7 +382,7 @@ TEST_CASE("a small dataset uses fewer partitions, and every partition gets work"
 TEST_CASE("partitions of a small dataset keep the reasons balanced", "[generator]") {
     // 60 examples per kind over 64 partitions: about one example per kind in every partition. The cells are fitted
     // for the whole dataset, so the reasons stay balanced even though no partition can be balanced on its own.
-    cr::Config job = small_config(60, 13);
+    cr::Config job      = small_config(60, 13);
     const cr::Dataset d = cr::generate_dataset(job, 4);
 
     REQUIRE(d.partitions == cr::MAX_PARTITIONS);

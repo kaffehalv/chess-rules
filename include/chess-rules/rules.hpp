@@ -175,8 +175,8 @@ enum Reason : std::uint8_t {
     KS_KING_STEP,         // the king walks into (or stays in) check
     KS_PINNED,            // a pinned piece leaves the pin line (not in check)
     KS_UNRESOLVED_CHECK,  // in check, and a non-king move that does not resolve it
-    KS_CASTLING,          // castling out of / through / into check (also: a pinned Chess960 rook stops shielding the king)
-    KS_EP,                // en passant that exposes the king
+    KS_CASTLING,  // castling out of / through / into check (also: a pinned Chess960 rook stops shielding the king)
+    KS_EP,        // en passant that exposes the king
     NUM_REASONS
 };
 constexpr int KS_FIRST = KS_KING_STEP;
