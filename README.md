@@ -210,10 +210,3 @@ row.
               7 pawn_rule 8 promotion_rule 9 castling_rule 10 ks_king_step 11 ks_pinned 12 ks_unresolved_check
               13 ks_castling 14 ks_ep
 
-## Disclaimer
-
-This is a complete rewrite, by Claude, of my previous code hosted at [Codeberg](https://codeberg.org/).
-The old version was based on random play and checking which types of moves were present.
-But e.g. en passant discovered checks do not arise very often. It was therefore not very efficient.
-So after discussing with Claude I let it rewrite it.
-Due to Codebergs strict no-LLM policy I migrated the data generation code to this repo.
